@@ -17,6 +17,8 @@ import com.example.data.model.ArchiveGroupMode
 import com.example.data.model.ThemeMode
 import com.example.data.prefs.UserPreferences
 import com.example.service.QuietNotificationListenerService
+import com.example.ui.util.NotificationSubGroup
+import com.example.ui.util.NotificationSubGrouper
 import com.example.ui.util.TimeFormatter
 import com.example.update.UpdateCheckResult
 import java.util.concurrent.atomic.AtomicBoolean
@@ -38,6 +40,7 @@ data class NotificationAppGroup(
     val packageName: String,
     val appName: String,
     val notifications: List<NotificationEntity>,
+    val subGroups: List<NotificationSubGroup> = emptyList(),
     val latestPostedAt: Long,
     val earliestPostedAt: Long,
 )
@@ -133,6 +136,10 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
     private val _collapsedPackages = MutableStateFlow<Set<String>>(emptySet())
     val collapsedPackages: StateFlow<Set<String>> = _collapsedPackages.asStateFlow()
 
+    // Sub-groups (> 15 notifications in an app) default to collapsed so backlogs stay calm & scannable
+    private val _expandedSubGroups = MutableStateFlow<Set<String>>(emptySet())
+    val expandedSubGroups: StateFlow<Set<String>> = _expandedSubGroups.asStateFlow()
+
     val inboxGroups: StateFlow<List<NotificationAppGroup>> = combine(
         repository.inboxNotifications,
         _inboxSearchQuery,
@@ -156,10 +163,16 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
             } else {
                 list.sortedBy { it.postedAt }
             }
+            val subGroups = NotificationSubGrouper.subGroupIfLarge(
+                packageName = pkg,
+                notifications = sortedItems,
+                sortNewestFirst = prefs.sortNewestFirst,
+            )
             NotificationAppGroup(
                 packageName = pkg,
                 appName = sortedItems.firstOrNull()?.appName ?: pkg,
                 notifications = sortedItems,
+                subGroups = subGroups,
                 latestPostedAt = list.maxOf { it.postedAt },
                 earliestPostedAt = list.minOf { it.postedAt },
             )
@@ -417,11 +430,20 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun toggleSubGroupExpanded(subGroupKey: String) {
+        _expandedSubGroups.update { current ->
+            if (subGroupKey in current) current - subGroupKey else current + subGroupKey
+        }
+    }
+
     fun toggleCollapseAllInboxGroups() {
         val allPackages = inboxGroups.value.map { it.packageName }.toSet()
         if (allPackages.isEmpty()) return
         val allCollapsed = allPackages.all { it in _collapsedPackages.value }
         _collapsedPackages.value = if (allCollapsed) emptySet() else allPackages
+        if (!allCollapsed) {
+            _expandedSubGroups.value = emptySet()
+        }
     }
 
     fun toggleArchiveSectionExpanded(sectionKey: String) {
@@ -462,6 +484,20 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
         _selectedIds.update { current ->
             val allSelected = groupIds.all { it in current }
             val next = if (allSelected) current - groupIds else current + groupIds
+            if (next.isEmpty()) {
+                _isSelectionMode.value = false
+            } else {
+                _isSelectionMode.value = true
+            }
+            next
+        }
+    }
+
+    fun toggleSubGroupSelection(subGroup: NotificationSubGroup) {
+        val subIds = subGroup.notifications.map { it.id }.toSet()
+        _selectedIds.update { current ->
+            val allSelected = subIds.all { it in current }
+            val next = if (allSelected) current - subIds else current + subIds
             if (next.isEmpty()) {
                 _isSelectionMode.value = false
             } else {
@@ -525,6 +561,38 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
                 _events.emit(
                     UiFeedbackEvent.ArchivedWithUndo(
                         message = "Archived $label from $appName",
+                        archivedIds = archived,
+                    )
+                )
+            }
+        }
+    }
+
+    // Level 2b Archival: Topic/similarity sub-group inside a large app group
+    fun archiveSubGroup(
+        subGroupKey: String,
+        appName: String,
+        topicTitle: String,
+        ids: List<Long>,
+    ) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val archived = repository.archiveSelected(ids)
+            if (archived.isNotEmpty()) {
+                val archivedSet = archived.toSet()
+                _expandedSubGroups.update { it - subGroupKey }
+                _selectedIds.update { current ->
+                    val next = current - archivedSet
+                    if (next.isEmpty() && _isSelectionMode.value) {
+                        _isSelectionMode.value = false
+                    }
+                    next
+                }
+                val label = if (archived.size == 1) "1 notification" else "${archived.size} notifications"
+                QuietNotificationListenerService.scheduleArchivedSnoozeCleanup(archived)
+                _events.emit(
+                    UiFeedbackEvent.ArchivedWithUndo(
+                        message = "Archived $label · $topicTitle ($appName)",
                         archivedIds = archived,
                     )
                 )

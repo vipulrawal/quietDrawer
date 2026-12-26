@@ -44,18 +44,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -149,7 +143,6 @@ fun PermissionSetupBanner(
  * Level 3 Archival Bar: Supports swiping left or right directly on the selection pill
  * OR tapping the Archive button to archive all multi-selected notifications at once.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MultiSelectSwipeArchiveBar(
     selectedCount: Int,
@@ -158,39 +151,6 @@ fun MultiSelectSwipeArchiveBar(
     onArchiveSelected: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val haptics = LocalHapticFeedback.current
-    val latestSelectedCount = rememberUpdatedState(selectedCount)
-    val latestOnArchiveSelected = rememberUpdatedState(onArchiveSelected)
-    val hasTriggered = remember { mutableStateOf(false) }
-
-    val swipeState = rememberSwipeToDismissBoxState(
-        confirmValueChange = { value ->
-            when (value) {
-                SwipeToDismissBoxValue.StartToEnd,
-                SwipeToDismissBoxValue.EndToStart -> {
-                    if (latestSelectedCount.value > 0 && !hasTriggered.value) {
-                        hasTriggered.value = true
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        latestOnArchiveSelected.value()
-                        true
-                    } else {
-                        false
-                    }
-                }
-                SwipeToDismissBoxValue.Settled -> true
-            }
-        },
-        positionalThreshold = { totalDistance -> totalDistance * 0.35f },
-    )
-
-    // Always snap back to Settled when selection changes or after an archive swipe
-    LaunchedEffect(selectedCount, hasTriggered.value) {
-        if (swipeState.currentValue != SwipeToDismissBoxValue.Settled) {
-            swipeState.snapTo(SwipeToDismissBoxValue.Settled)
-        }
-        hasTriggered.value = false
-    }
-
     Surface(
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -251,15 +211,21 @@ fun MultiSelectSwipeArchiveBar(
                 }
             }
 
-            // Dedicated left-or-right swipe strip to archive all multi-selected notifications
-            SwipeToDismissBox(
-                state = swipeState,
-                enableDismissFromStartToEnd = selectedCount > 0,
-                enableDismissFromEndToStart = selectedCount > 0,
-                backgroundContent = {
+            // Dedicated left-or-right scroll-safe swipe strip to archive all multi-selected notifications
+            CalmSwipeToDismiss(
+                enableStartToEnd = selectedCount > 0,
+                enableEndToStart = selectedCount > 0,
+                positionalThresholdFraction = 0.42f,
+                resetKey = selectedCount,
+                onDismiss = {
+                    if (selectedCount > 0) {
+                        onArchiveSelected()
+                    }
+                },
+                backgroundContent = { direction, _, _ ->
                     ArchiveSwipeBackground(
                         label = stringResource(R.string.action_archive),
-                        dismissDirection = swipeState.dismissDirection,
+                        dismissDirection = direction,
                     )
                 },
                 modifier = Modifier
@@ -319,7 +285,6 @@ fun MultiSelectSwipeArchiveBar(
  * Disabled while multi-select mode is active so selecting/swiping individual notifications
  * can never accidentally archive the whole group.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SwipeableAppGroupHeader(
     group: NotificationAppGroup,
@@ -333,50 +298,23 @@ fun SwipeableAppGroupHeader(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val haptics = LocalHapticFeedback.current
-    val latestIsSelectionMode = rememberUpdatedState(isSelectionMode)
-    val latestOnArchiveGroup = rememberUpdatedState(onArchiveGroup)
-    val hasTriggered = remember { mutableStateOf(false) }
-
-    val swipeState = rememberSwipeToDismissBoxState(
-        confirmValueChange = { value ->
-            when (value) {
-                SwipeToDismissBoxValue.StartToEnd,
-                SwipeToDismissBoxValue.EndToStart -> {
-                    if (!latestIsSelectionMode.value && !hasTriggered.value) {
-                        hasTriggered.value = true
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        latestOnArchiveGroup.value()
-                        true
-                    } else {
-                        false
-                    }
-                }
-                SwipeToDismissBoxValue.Settled -> true
-            }
-        },
-        positionalThreshold = { totalDistance -> totalDistance * 0.45f },
-    )
-
-    // Reset saved dismiss state on Undo, re-entry, or when group notifications change
-    LaunchedEffect(group.packageName, group.notifications.size, isSelectionMode) {
-        hasTriggered.value = false
-        if (swipeState.currentValue != SwipeToDismissBoxValue.Settled) {
-            swipeState.snapTo(SwipeToDismissBoxValue.Settled)
-        }
-    }
-
     val allInGroupSelected = group.notifications.isNotEmpty() &&
         group.notifications.all { it.id in selectedIds }
 
-    SwipeToDismissBox(
-        state = swipeState,
-        enableDismissFromStartToEnd = !isSelectionMode,
-        enableDismissFromEndToStart = !isSelectionMode,
-        backgroundContent = {
+    CalmSwipeToDismiss(
+        enableStartToEnd = !isSelectionMode,
+        enableEndToStart = !isSelectionMode,
+        positionalThresholdFraction = 0.48f,
+        resetKey = Triple(group.packageName, group.notifications.size, isSelectionMode),
+        onDismiss = {
+            if (!isSelectionMode) {
+                onArchiveGroup()
+            }
+        },
+        backgroundContent = { direction, _, _ ->
             ArchiveSwipeBackground(
                 label = "${stringResource(R.string.action_archive_group)} (${group.notifications.size})",
-                dismissDirection = swipeState.dismissDirection,
+                dismissDirection = direction,
             )
         },
         modifier = modifier
@@ -505,7 +443,6 @@ fun SwipeableAppGroupHeader(
  * so the user can swipe left or right (or tap Archive/Collapse) to clear the entire group
  * without scrolling back to the top header.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SwipeableAppGroupFooter(
     group: NotificationAppGroup,
@@ -514,47 +451,20 @@ fun SwipeableAppGroupFooter(
     onArchiveGroup: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val haptics = LocalHapticFeedback.current
-    val latestIsSelectionMode = rememberUpdatedState(isSelectionMode)
-    val latestOnArchiveGroup = rememberUpdatedState(onArchiveGroup)
-    val hasTriggered = remember { mutableStateOf(false) }
-
-    val swipeState = rememberSwipeToDismissBoxState(
-        confirmValueChange = { value ->
-            when (value) {
-                SwipeToDismissBoxValue.StartToEnd,
-                SwipeToDismissBoxValue.EndToStart -> {
-                    if (!latestIsSelectionMode.value && !hasTriggered.value) {
-                        hasTriggered.value = true
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        latestOnArchiveGroup.value()
-                        true
-                    } else {
-                        false
-                    }
-                }
-                SwipeToDismissBoxValue.Settled -> true
+    CalmSwipeToDismiss(
+        enableStartToEnd = !isSelectionMode,
+        enableEndToStart = !isSelectionMode,
+        positionalThresholdFraction = 0.48f,
+        resetKey = Triple(group.packageName, group.notifications.size, isSelectionMode),
+        onDismiss = {
+            if (!isSelectionMode) {
+                onArchiveGroup()
             }
         },
-        positionalThreshold = { totalDistance -> totalDistance * 0.45f },
-    )
-
-    // Always snap back to Settled on Undo, re-entry, or when group notifications change
-    LaunchedEffect(group.packageName, group.notifications.size, isSelectionMode) {
-        hasTriggered.value = false
-        if (swipeState.currentValue != SwipeToDismissBoxValue.Settled) {
-            swipeState.snapTo(SwipeToDismissBoxValue.Settled)
-        }
-    }
-
-    SwipeToDismissBox(
-        state = swipeState,
-        enableDismissFromStartToEnd = !isSelectionMode,
-        enableDismissFromEndToStart = !isSelectionMode,
-        backgroundContent = {
+        backgroundContent = { direction, _, _ ->
             ArchiveSwipeBackground(
                 label = "${stringResource(R.string.action_archive_group)} (${group.notifications.size})",
-                dismissDirection = swipeState.dismissDirection,
+                dismissDirection = direction,
             )
         },
         modifier = modifier
@@ -646,7 +556,7 @@ fun SwipeableAppGroupFooter(
  * Swipe left or right on any individual notification to archive ONLY that notification
  * (or archive ONLY the selected notifications if this row is part of an active multi-selection).
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SwipeableNotificationRow(
     item: NotificationEntity,
@@ -660,36 +570,6 @@ fun SwipeableNotificationRow(
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
-    val latestOnSwipeArchive = rememberUpdatedState(onSwipeArchive)
-    val hasTriggered = remember { mutableStateOf(false) }
-
-    val swipeState = rememberSwipeToDismissBoxState(
-        confirmValueChange = { value ->
-            when (value) {
-                SwipeToDismissBoxValue.StartToEnd,
-                SwipeToDismissBoxValue.EndToStart -> {
-                    if (!hasTriggered.value) {
-                        hasTriggered.value = true
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        latestOnSwipeArchive.value()
-                        true
-                    } else {
-                        false
-                    }
-                }
-                SwipeToDismissBoxValue.Settled -> true
-            }
-        },
-        positionalThreshold = { totalDistance -> totalDistance * 0.35f },
-    )
-
-    // Ensure restored items (via Undo or Archive -> Restore) never stay stuck in dismissed state
-    LaunchedEffect(item.id) {
-        hasTriggered.value = false
-        if (swipeState.currentValue != SwipeToDismissBoxValue.Settled) {
-            swipeState.snapTo(SwipeToDismissBoxValue.Settled)
-        }
-    }
 
     val containerColor by animateColorAsState(
         targetValue = if (isSelected) {
@@ -712,14 +592,16 @@ fun SwipeableNotificationRow(
         stringResource(R.string.action_archive)
     }
 
-    SwipeToDismissBox(
-        state = swipeState,
-        enableDismissFromStartToEnd = true,
-        enableDismissFromEndToStart = true,
-        backgroundContent = {
+    CalmSwipeToDismiss(
+        enableStartToEnd = true,
+        enableEndToStart = true,
+        positionalThresholdFraction = 0.42f,
+        resetKey = item.id,
+        onDismiss = { onSwipeArchive() },
+        backgroundContent = { direction, _, _ ->
             ArchiveSwipeBackground(
                 label = swipeLabel,
-                dismissDirection = swipeState.dismissDirection,
+                dismissDirection = direction,
             )
         },
         modifier = modifier
@@ -837,7 +719,6 @@ fun SwipeableNotificationRow(
  * Swipeable Archive Row: Swipe Right -> Restore to Inbox; Swipe Left -> Delete permanently.
  * Clicking always still opens the notification in the originating app!
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SwipeableArchivedRow(
     item: NotificationEntity,
@@ -849,53 +730,21 @@ fun SwipeableArchivedRow(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val haptics = LocalHapticFeedback.current
-    val latestOnRestore = rememberUpdatedState(onRestore)
-    val latestOnDelete = rememberUpdatedState(onDelete)
-    val hasTriggered = remember { mutableStateOf(false) }
 
-    val swipeState = rememberSwipeToDismissBoxState(
-        confirmValueChange = { value ->
-            when (value) {
-                SwipeToDismissBoxValue.StartToEnd -> {
-                    if (!hasTriggered.value) {
-                        hasTriggered.value = true
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        latestOnRestore.value()
-                        true
-                    } else {
-                        false
-                    }
-                }
-                SwipeToDismissBoxValue.EndToStart -> {
-                    if (!hasTriggered.value) {
-                        hasTriggered.value = true
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        latestOnDelete.value()
-                        true
-                    } else {
-                        false
-                    }
-                }
-                SwipeToDismissBoxValue.Settled -> true
+    CalmSwipeToDismiss(
+        enableStartToEnd = true,
+        enableEndToStart = true,
+        positionalThresholdFraction = 0.42f,
+        resetKey = item.id,
+        onDismiss = { direction ->
+            if (direction == CalmSwipeDirection.StartToEnd) {
+                onRestore()
+            } else {
+                onDelete()
             }
         },
-        positionalThreshold = { totalDistance -> totalDistance * 0.35f },
-    )
-
-    LaunchedEffect(item.id) {
-        hasTriggered.value = false
-        if (swipeState.currentValue != SwipeToDismissBoxValue.Settled) {
-            swipeState.snapTo(SwipeToDismissBoxValue.Settled)
-        }
-    }
-
-    SwipeToDismissBox(
-        state = swipeState,
-        enableDismissFromStartToEnd = true,
-        enableDismissFromEndToStart = true,
-        backgroundContent = {
-            val isRestore = swipeState.dismissDirection == SwipeToDismissBoxValue.StartToEnd
+        backgroundContent = { direction, _, _ ->
+            val isRestore = direction == CalmSwipeDirection.StartToEnd
             val bgColor = if (isRestore) {
                 MaterialTheme.colorScheme.primaryContainer
             } else {
@@ -1038,14 +887,13 @@ fun SwipeableArchivedRow(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ArchiveSwipeBackground(
     label: String,
-    dismissDirection: SwipeToDismissBoxValue,
+    dismissDirection: CalmSwipeDirection?,
 ) {
     val alignment = when (dismissDirection) {
-        SwipeToDismissBoxValue.EndToStart -> Alignment.CenterEnd
+        CalmSwipeDirection.EndToStart -> Alignment.CenterEnd
         else -> Alignment.CenterStart
     }
     Box(

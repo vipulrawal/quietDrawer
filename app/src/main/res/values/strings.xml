@@ -28,6 +28,8 @@
     <string name="action_cancel_selection">Cancel</string>
     <string name="action_archive">Archive</string>
     <string name="action_archive_group">Archive group</string>
+    <string name="action_archive_topic">Archive topic</string>
+    <string name="subgroup_grouped_caption">Auto-grouped into %1$d topics · Tap to expand or swipe to archive</string>
     <string name="action_collapse_group">Collapse group</string>
     <string name="action_expand_group">Expand group</string>
     <string name="action_collapse_all">Collapse all</string>

@@ -74,6 +74,7 @@ import com.example.ui.components.PermissionSetupBanner
 import com.example.ui.components.SwipeableAppGroupFooter
 import com.example.ui.components.SwipeableAppGroupHeader
 import com.example.ui.components.SwipeableNotificationRow
+import com.example.ui.components.SwipeableSubGroupHeader
 import kotlinx.coroutines.delay
 
 private sealed interface PendingBottomGroupAction {
@@ -102,12 +103,13 @@ fun InboxScreen(
     val isSelectionMode by viewModel.isSelectionMode.collectAsStateWithLifecycle()
     val selectedIds by viewModel.selectedIds.collectAsStateWithLifecycle()
     val collapsedPackages by viewModel.collapsedPackages.collectAsStateWithLifecycle()
+    val expandedSubGroups by viewModel.expandedSubGroups.collectAsStateWithLifecycle()
 
     var showSearch by rememberSaveable { mutableStateOf(false) }
     val listState = rememberLazyListState()
     var pendingBottomAction by remember { mutableStateOf<PendingBottomGroupAction?>(null) }
 
-    LaunchedEffect(pendingBottomAction, groups, collapsedPackages, hasAccess) {
+    LaunchedEffect(pendingBottomAction, groups, collapsedPackages, expandedSubGroups, hasAccess) {
         val action = pendingBottomAction ?: return@LaunchedEffect
         when (action) {
             is PendingBottomGroupAction.ArchiveFromFooter -> {
@@ -118,9 +120,9 @@ fun InboxScreen(
                     return@LaunchedEffect
                 }
                 val targetIndex = action.nextPackage?.let { nextPkg ->
-                    computeGroupHeaderIndex(nextPkg, hasAccess, groups, collapsedPackages)
+                    computeGroupHeaderIndex(nextPkg, hasAccess, groups, collapsedPackages, expandedSubGroups)
                 } ?: action.previousPackage?.let { prevPkg ->
-                    computeGroupHeaderIndex(prevPkg, hasAccess, groups, collapsedPackages)
+                    computeGroupHeaderIndex(prevPkg, hasAccess, groups, collapsedPackages, expandedSubGroups)
                 } ?: 0
                 listState.scrollToItem(index = targetIndex, scrollOffset = 0)
                 pendingBottomAction = null
@@ -137,6 +139,7 @@ fun InboxScreen(
                     hasAccess = hasAccess,
                     groups = groups,
                     collapsedPackages = collapsedPackages,
+                    expandedSubGroups = expandedSubGroups,
                 ) ?: 0
                 listState.scrollToItem(index = targetIndex, scrollOffset = 0)
                 pendingBottomAction = null
@@ -413,53 +416,156 @@ fun InboxScreen(
                         }
 
                         if (isExpanded) {
-                            items(
-                                items = group.notifications,
-                                key = { notif -> "notif_${notif.id}" },
-                            ) { item ->
-                                val isSelected = item.id in selectedIds
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 12.dp),
-                                ) {
-                                    // Subtle editorial hairline linking notifications to their app group
-                                    Box(
+                            if (group.subGroups.isNotEmpty()) {
+                                item(key = "subgroup_caption_${group.packageName}") {
+                                    Text(
+                                        text = stringResource(
+                                            R.string.subgroup_grouped_caption,
+                                            group.subGroups.size,
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(start = 24.dp, top = 2.dp),
+                                    )
+                                }
+
+                                group.subGroups.forEach { subGroup ->
+                                    val isSubExpanded = subGroup.key in expandedSubGroups
+
+                                    item(key = "subgroup_header_${subGroup.key}") {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 12.dp),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .padding(end = 10.dp, top = 6.dp, bottom = 6.dp)
+                                                    .width(2.dp)
+                                                    .height(40.dp)
+                                                    .clip(CircleShape)
+                                                    .background(MaterialTheme.colorScheme.outlineVariant),
+                                            )
+                                            SwipeableSubGroupHeader(
+                                                subGroup = subGroup,
+                                                isExpanded = isSubExpanded,
+                                                isSelectionMode = isSelectionMode,
+                                                selectedIds = selectedIds,
+                                                onToggleExpand = { viewModel.toggleSubGroupExpanded(subGroup.key) },
+                                                onToggleSubGroupSelect = { viewModel.toggleSubGroupSelection(subGroup) },
+                                                onArchiveSubGroup = {
+                                                    viewModel.archiveSubGroup(
+                                                        subGroupKey = subGroup.key,
+                                                        appName = group.appName,
+                                                        topicTitle = subGroup.title,
+                                                        ids = subGroup.notifications.map { it.id },
+                                                    )
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                    }
+
+                                    if (isSubExpanded) {
+                                        items(
+                                            items = subGroup.notifications,
+                                            key = { notif -> "notif_${notif.id}" },
+                                        ) { item ->
+                                            val isSelected = item.id in selectedIds
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(start = 28.dp),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .padding(end = 10.dp, top = 4.dp, bottom = 4.dp)
+                                                        .width(2.dp)
+                                                        .height(48.dp)
+                                                        .clip(CircleShape)
+                                                        .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
+                                                )
+                                                SwipeableNotificationRow(
+                                                    item = item,
+                                                    isSelectionMode = isSelectionMode,
+                                                    isSelected = isSelected,
+                                                    selectedCount = selectedIds.size,
+                                                    onClick = {
+                                                        if (isSelectionMode) {
+                                                            viewModel.toggleItemSelection(item.id)
+                                                        } else {
+                                                            handleOpenNotification(item)
+                                                        }
+                                                    },
+                                                    onLongClick = {
+                                                        if (!isSelectionMode) {
+                                                            viewModel.startSelection(item.id)
+                                                        } else {
+                                                            viewModel.toggleItemSelection(item.id)
+                                                        }
+                                                    },
+                                                    onSwipeArchive = {
+                                                        if (isSelectionMode && isSelected && selectedIds.size > 1) {
+                                                            viewModel.archiveSelected()
+                                                        } else {
+                                                            viewModel.archiveSingle(item)
+                                                        }
+                                                    },
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                items(
+                                    items = group.notifications,
+                                    key = { notif -> "notif_${notif.id}" },
+                                ) { item ->
+                                    val isSelected = item.id in selectedIds
+                                    Row(
                                         modifier = Modifier
-                                            .padding(end = 10.dp, top = 4.dp, bottom = 4.dp)
-                                            .width(2.dp)
-                                            .height(48.dp)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.outlineVariant),
-                                    )
-                                    SwipeableNotificationRow(
-                                        item = item,
-                                        isSelectionMode = isSelectionMode,
-                                        isSelected = isSelected,
-                                        selectedCount = selectedIds.size,
-                                        onClick = {
-                                            if (isSelectionMode) {
-                                                viewModel.toggleItemSelection(item.id)
-                                            } else {
-                                                handleOpenNotification(item)
-                                            }
-                                        },
-                                        onLongClick = {
-                                            if (!isSelectionMode) {
-                                                viewModel.startSelection(item.id)
-                                            } else {
-                                                viewModel.toggleItemSelection(item.id)
-                                            }
-                                        },
-                                        onSwipeArchive = {
-                                            if (isSelectionMode && isSelected && selectedIds.size > 1) {
-                                                viewModel.archiveSelected()
-                                            } else {
-                                                viewModel.archiveSingle(item)
-                                            }
-                                        },
-                                        modifier = Modifier.weight(1f),
-                                    )
+                                            .fillMaxWidth()
+                                            .padding(start = 12.dp),
+                                    ) {
+                                        // Subtle editorial hairline linking notifications to their app group
+                                        Box(
+                                            modifier = Modifier
+                                                .padding(end = 10.dp, top = 4.dp, bottom = 4.dp)
+                                                .width(2.dp)
+                                                .height(48.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.outlineVariant),
+                                        )
+                                        SwipeableNotificationRow(
+                                            item = item,
+                                            isSelectionMode = isSelectionMode,
+                                            isSelected = isSelected,
+                                            selectedCount = selectedIds.size,
+                                            onClick = {
+                                                if (isSelectionMode) {
+                                                    viewModel.toggleItemSelection(item.id)
+                                                } else {
+                                                    handleOpenNotification(item)
+                                                }
+                                            },
+                                            onLongClick = {
+                                                if (!isSelectionMode) {
+                                                    viewModel.startSelection(item.id)
+                                                } else {
+                                                    viewModel.toggleItemSelection(item.id)
+                                                }
+                                            },
+                                            onSwipeArchive = {
+                                                if (isSelectionMode && isSelected && selectedIds.size > 1) {
+                                                    viewModel.archiveSelected()
+                                                } else {
+                                                    viewModel.archiveSingle(item)
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
                                 }
                             }
 
@@ -502,6 +608,7 @@ private fun computeGroupHeaderIndex(
     hasAccess: Boolean,
     groups: List<NotificationAppGroup>,
     collapsedPackages: Set<String>,
+    expandedSubGroups: Set<String>,
 ): Int? {
     if (groups.isEmpty()) return null
     var index = 0
@@ -515,7 +622,17 @@ private fun computeGroupHeaderIndex(
         index += 1 // group header
         val isExpanded = group.packageName !in collapsedPackages
         if (isExpanded) {
-            index += group.notifications.size
+            if (group.subGroups.isNotEmpty()) {
+                index += 1 // subgroup caption
+                group.subGroups.forEach { subGroup ->
+                    index += 1 // subgroup header
+                    if (subGroup.key in expandedSubGroups) {
+                        index += subGroup.notifications.size
+                    }
+                }
+            } else {
+                index += group.notifications.size
+            }
             if (group.notifications.size > 5) {
                 index += 1 // group footer
             }

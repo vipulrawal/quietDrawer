@@ -50,6 +50,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,6 +66,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.local.NotificationEntity
+import com.example.service.FallbackReason
 import com.example.service.LaunchResult
 import com.example.service.NotificationLauncher
 import com.example.ui.NotificationAppGroup
@@ -74,8 +76,10 @@ import com.example.ui.components.PermissionSetupBanner
 import com.example.ui.components.SwipeableAppGroupFooter
 import com.example.ui.components.SwipeableAppGroupHeader
 import com.example.ui.components.SwipeableNotificationRow
+import com.example.ui.components.SwipeableSubGroupFooter
 import com.example.ui.components.SwipeableSubGroupHeader
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private sealed interface PendingBottomGroupAction {
     data class ArchiveFromFooter(
@@ -86,6 +90,20 @@ private sealed interface PendingBottomGroupAction {
 
     data class CollapseFromFooter(
         val collapsedPackage: String,
+    ) : PendingBottomGroupAction
+
+    data class ArchiveFromSubGroupFooter(
+        val archivedSubGroupKey: String,
+        val parentPackage: String,
+        val nextSubGroupKey: String?,
+        val previousSubGroupKey: String?,
+        val hasDirectNotifications: Boolean,
+        val nextPackage: String?,
+        val previousPackage: String?,
+    ) : PendingBottomGroupAction
+
+    data class CollapseFromSubGroupFooter(
+        val collapsedSubGroupKey: String,
     ) : PendingBottomGroupAction
 }
 
@@ -107,6 +125,7 @@ fun InboxScreen(
 
     var showSearch by rememberSaveable { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val launchScope = rememberCoroutineScope()
     var pendingBottomAction by remember { mutableStateOf<PendingBottomGroupAction?>(null) }
 
     LaunchedEffect(pendingBottomAction, groups, collapsedPackages, expandedSubGroups, hasAccess) {
@@ -144,6 +163,50 @@ fun InboxScreen(
                 listState.scrollToItem(index = targetIndex, scrollOffset = 0)
                 pendingBottomAction = null
             }
+
+            is PendingBottomGroupAction.ArchiveFromSubGroupFooter -> {
+                val stillExists = groups.any { group ->
+                    group.subGroups.any { sg -> sg.key == action.archivedSubGroupKey }
+                }
+                if (stillExists) {
+                    delay(1_500L)
+                    pendingBottomAction = null
+                    return@LaunchedEffect
+                }
+                val targetIndex = action.nextSubGroupKey?.let { nextKey ->
+                    computeSubGroupHeaderIndex(nextKey, hasAccess, groups, collapsedPackages, expandedSubGroups)
+                } ?: if (action.hasDirectNotifications) {
+                    computeDirectCaptionIndex(action.parentPackage, hasAccess, groups, collapsedPackages, expandedSubGroups)
+                } else {
+                    null
+                } ?: action.previousSubGroupKey?.let { prevKey ->
+                    computeSubGroupHeaderIndex(prevKey, hasAccess, groups, collapsedPackages, expandedSubGroups)
+                } ?: computeGroupHeaderIndex(action.parentPackage, hasAccess, groups, collapsedPackages, expandedSubGroups)
+                    ?: action.nextPackage?.let { nextPkg ->
+                        computeGroupHeaderIndex(nextPkg, hasAccess, groups, collapsedPackages, expandedSubGroups)
+                    } ?: action.previousPackage?.let { prevPkg ->
+                        computeGroupHeaderIndex(prevPkg, hasAccess, groups, collapsedPackages, expandedSubGroups)
+                    } ?: 0
+                listState.scrollToItem(index = targetIndex, scrollOffset = 0)
+                pendingBottomAction = null
+            }
+
+            is PendingBottomGroupAction.CollapseFromSubGroupFooter -> {
+                if (action.collapsedSubGroupKey in expandedSubGroups) {
+                    delay(1_500L)
+                    pendingBottomAction = null
+                    return@LaunchedEffect
+                }
+                val targetIndex = computeSubGroupHeaderIndex(
+                    targetSubGroupKey = action.collapsedSubGroupKey,
+                    hasAccess = hasAccess,
+                    groups = groups,
+                    collapsedPackages = collapsedPackages,
+                    expandedSubGroups = expandedSubGroups,
+                ) ?: 0
+                listState.scrollToItem(index = targetIndex, scrollOffset = 0)
+                pendingBottomAction = null
+            }
         }
     }
 
@@ -163,11 +226,24 @@ fun InboxScreen(
     }
 
     val handleOpenNotification: (NotificationEntity) -> Unit = { item ->
-        val result = NotificationLauncher.openNotification(context, item)
-        if (result is LaunchResult.Failed) {
-            viewModel.emitFeedbackMessage(context.getString(R.string.open_app_failed, result.appName))
-        } else {
-            viewModel.onNotificationOpened(item)
+        launchScope.launch {
+            when (val result = NotificationLauncher.openNotificationResilient(context, item)) {
+                is LaunchResult.Failed -> {
+                    viewModel.emitFeedbackMessage(context.getString(R.string.open_app_failed, result.appName))
+                }
+                is LaunchResult.OpenedApp -> {
+                    val resId = when (result.reason) {
+                        FallbackReason.TOKEN_EXPIRED -> R.string.open_fallback_expired
+                        FallbackReason.LISTENER_UNAVAILABLE -> R.string.open_fallback_listener_unavailable
+                        FallbackReason.NO_STANDALONE_LINK -> R.string.open_fallback_no_link
+                    }
+                    viewModel.emitFeedbackMessage(context.getString(resId, result.appName))
+                    viewModel.onNotificationOpened(item)
+                }
+                else -> {
+                    viewModel.onNotificationOpened(item)
+                }
+            }
         }
     }
 
@@ -429,8 +505,10 @@ fun InboxScreen(
                                     )
                                 }
 
-                                group.subGroups.forEach { subGroup ->
+                                group.subGroups.forEachIndexed { subIndex, subGroup ->
                                     val isSubExpanded = subGroup.key in expandedSubGroups
+                                    val nextSubGroupKey = group.subGroups.getOrNull(subIndex + 1)?.key
+                                    val previousSubGroupKey = group.subGroups.getOrNull(subIndex - 1)?.key
 
                                     item(key = "subgroup_header_${subGroup.key}") {
                                         Row(
@@ -514,6 +592,116 @@ fun InboxScreen(
                                                     modifier = Modifier.weight(1f),
                                                 )
                                             }
+                                        }
+
+                                        // Bottom swipe action bar for every expanded sub-group (all have 5+ alerts)
+                                        item(key = "subgroup_footer_${subGroup.key}") {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(start = 28.dp),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .padding(end = 10.dp, top = 6.dp, bottom = 6.dp)
+                                                        .width(2.dp)
+                                                        .height(34.dp)
+                                                        .clip(CircleShape)
+                                                        .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
+                                                )
+                                                SwipeableSubGroupFooter(
+                                                    subGroup = subGroup,
+                                                    isSelectionMode = isSelectionMode,
+                                                    onCollapseSubGroup = {
+                                                        pendingBottomAction = PendingBottomGroupAction.CollapseFromSubGroupFooter(
+                                                            collapsedSubGroupKey = subGroup.key,
+                                                        )
+                                                        viewModel.toggleSubGroupExpanded(subGroup.key)
+                                                    },
+                                                    onArchiveSubGroup = {
+                                                        pendingBottomAction = PendingBottomGroupAction.ArchiveFromSubGroupFooter(
+                                                            archivedSubGroupKey = subGroup.key,
+                                                            parentPackage = group.packageName,
+                                                            nextSubGroupKey = nextSubGroupKey,
+                                                            previousSubGroupKey = previousSubGroupKey,
+                                                            hasDirectNotifications = group.directNotifications.isNotEmpty(),
+                                                            nextPackage = nextPackage,
+                                                            previousPackage = previousPackage,
+                                                        )
+                                                        viewModel.archiveSubGroup(
+                                                            subGroupKey = subGroup.key,
+                                                            appName = group.appName,
+                                                            topicTitle = subGroup.title,
+                                                            ids = subGroup.notifications.map { it.id },
+                                                        )
+                                                    },
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Smaller leftover clusters (< 5 notifications) stay directly inside the main app group
+                                if (group.directNotifications.isNotEmpty()) {
+                                    item(key = "direct_caption_${group.packageName}") {
+                                        Text(
+                                            text = stringResource(
+                                                R.string.subgroup_direct_items_caption,
+                                                group.appName,
+                                                group.directNotifications.size,
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(start = 24.dp, top = 6.dp),
+                                        )
+                                    }
+                                    items(
+                                        items = group.directNotifications,
+                                        key = { notif -> "notif_${notif.id}" },
+                                    ) { item ->
+                                        val isSelected = item.id in selectedIds
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 12.dp),
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .padding(end = 10.dp, top = 4.dp, bottom = 4.dp)
+                                                    .width(2.dp)
+                                                    .height(48.dp)
+                                                    .clip(CircleShape)
+                                                    .background(MaterialTheme.colorScheme.outlineVariant),
+                                            )
+                                            SwipeableNotificationRow(
+                                                item = item,
+                                                isSelectionMode = isSelectionMode,
+                                                isSelected = isSelected,
+                                                selectedCount = selectedIds.size,
+                                                onClick = {
+                                                    if (isSelectionMode) {
+                                                        viewModel.toggleItemSelection(item.id)
+                                                    } else {
+                                                        handleOpenNotification(item)
+                                                    }
+                                                },
+                                                onLongClick = {
+                                                    if (!isSelectionMode) {
+                                                        viewModel.startSelection(item.id)
+                                                    } else {
+                                                        viewModel.toggleItemSelection(item.id)
+                                                    }
+                                                },
+                                                onSwipeArchive = {
+                                                    if (isSelectionMode && isSelected && selectedIds.size > 1) {
+                                                        viewModel.archiveSelected()
+                                                    } else {
+                                                        viewModel.archiveSingle(item)
+                                                    }
+                                                },
+                                                modifier = Modifier.weight(1f),
+                                            )
                                         }
                                     }
                                 }
@@ -628,7 +816,100 @@ private fun computeGroupHeaderIndex(
                     index += 1 // subgroup header
                     if (subGroup.key in expandedSubGroups) {
                         index += subGroup.notifications.size
+                        index += 1 // subgroup footer
                     }
+                }
+                if (group.directNotifications.isNotEmpty()) {
+                    index += 1 // direct caption
+                    index += group.directNotifications.size
+                }
+            } else {
+                index += group.notifications.size
+            }
+            if (group.notifications.size > 5) {
+                index += 1 // group footer
+            }
+        }
+        index += 1 // group spacer
+    }
+    return null
+}
+
+private fun computeSubGroupHeaderIndex(
+    targetSubGroupKey: String,
+    hasAccess: Boolean,
+    groups: List<NotificationAppGroup>,
+    collapsedPackages: Set<String>,
+    expandedSubGroups: Set<String>,
+): Int? {
+    if (groups.isEmpty()) return null
+    var index = 0
+    if (!hasAccess) index += 1
+    index += 1 // sort_caption
+
+    groups.forEach { group ->
+        index += 1 // group header
+        val isExpanded = group.packageName !in collapsedPackages
+        if (isExpanded) {
+            if (group.subGroups.isNotEmpty()) {
+                index += 1 // subgroup caption
+                group.subGroups.forEach { subGroup ->
+                    if (subGroup.key == targetSubGroupKey) {
+                        return index
+                    }
+                    index += 1 // subgroup header
+                    if (subGroup.key in expandedSubGroups) {
+                        index += subGroup.notifications.size
+                        index += 1 // subgroup footer
+                    }
+                }
+                if (group.directNotifications.isNotEmpty()) {
+                    index += 1 // direct caption
+                    index += group.directNotifications.size
+                }
+            } else {
+                index += group.notifications.size
+            }
+            if (group.notifications.size > 5) {
+                index += 1 // group footer
+            }
+        }
+        index += 1 // group spacer
+    }
+    return null
+}
+
+private fun computeDirectCaptionIndex(
+    targetPackageName: String,
+    hasAccess: Boolean,
+    groups: List<NotificationAppGroup>,
+    collapsedPackages: Set<String>,
+    expandedSubGroups: Set<String>,
+): Int? {
+    if (groups.isEmpty()) return null
+    var index = 0
+    if (!hasAccess) index += 1
+    index += 1 // sort_caption
+
+    groups.forEach { group ->
+        index += 1 // group header
+        val isExpanded = group.packageName !in collapsedPackages
+        if (isExpanded) {
+            if (group.subGroups.isNotEmpty()) {
+                index += 1 // subgroup caption
+                group.subGroups.forEach { subGroup ->
+                    index += 1 // subgroup header
+                    if (subGroup.key in expandedSubGroups) {
+                        index += subGroup.notifications.size
+                        index += 1 // subgroup footer
+                    }
+                }
+                if (group.directNotifications.isNotEmpty()) {
+                    if (group.packageName == targetPackageName) {
+                        return index
+                    }
+                    index += 1 // direct caption
+                    index += group.directNotifications.size
                 }
             } else {
                 index += group.notifications.size

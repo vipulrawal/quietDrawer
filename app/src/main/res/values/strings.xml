@@ -29,7 +29,9 @@
     <string name="action_archive">Archive</string>
     <string name="action_archive_group">Archive group</string>
     <string name="action_archive_topic">Archive topic</string>
-    <string name="subgroup_grouped_caption">Auto-grouped into %1$d topics · Tap to expand or swipe to archive</string>
+    <string name="subgroup_grouped_caption">Auto-grouped into %1$d topics (5+ alerts each) · Swipe top or bottom bar to archive</string>
+    <string name="subgroup_direct_items_caption">More from %1$s (%2$d)</string>
+    <string name="swipe_to_archive_subgroup_footer">Swipe to archive %1$s (%2$d)</string>
     <string name="action_collapse_group">Collapse group</string>
     <string name="action_expand_group">Expand group</string>
     <string name="action_collapse_all">Collapse all</string>
@@ -47,6 +49,9 @@
     <string name="restored_snackbar">Restored to inbox</string>
     <string name="deleted_snackbar">Removed from history</string>
     <string name="open_app_failed">Could not open %1$s</string>
+    <string name="open_fallback_expired">Opened %1$s home — this notification’s deep link expired</string>
+    <string name="open_fallback_listener_unavailable">Opened %1$s home — QuietDrawer is reconnecting to notification access</string>
+    <string name="open_fallback_no_link">Opened %1$s home — this alert didn’t provide a standalone link</string>
 
     <!-- Archive / History -->
     <string name="archive_title">Archive</string>

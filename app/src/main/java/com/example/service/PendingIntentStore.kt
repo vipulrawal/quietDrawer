@@ -5,26 +5,39 @@ import java.util.LinkedHashMap
 
 /**
  * Bounded, thread-safe in-memory cache holding live [PendingIntent] references captured
- * from intercepted notifications (both primary contentIntent and backup bubbleMetadata intent).
+ * from intercepted notifications (primary contentIntent, bubbleMetadata intent, and
+ * smart-ranked non-destructive actionIntents like "Read", "Open", "View").
  *
  * Indexed by Room notification ID, Android sbnKey, and a stable content fingerprint
  * `(packageName, title, text)` so re-hydration after process restarts or sbnKey rotations
  * always reconnects notifications to their exact originating screen.
  */
 object PendingIntentStore {
-    private const val MAX_ENTRIES = 600
+    private const val MAX_ENTRIES = 700
+    private const val MAX_ACTION_INTENTS = 3
 
     data class CapturedIntents(
         val contentIntent: PendingIntent? = null,
         val bubbleIntent: PendingIntent? = null,
+        val actionIntents: List<PendingIntent> = emptyList(),
     ) {
         val isEmpty: Boolean
-            get() = contentIntent == null && bubbleIntent == null
+            get() = contentIntent == null && bubbleIntent == null && actionIntents.isEmpty()
 
         fun mergeWith(other: CapturedIntents): CapturedIntents {
+            val mergedActions = ArrayList<PendingIntent>(MAX_ACTION_INTENTS)
+            for (pi in actionIntents) {
+                if (mergedActions.size >= MAX_ACTION_INTENTS) break
+                if (mergedActions.none { it == pi }) mergedActions.add(pi)
+            }
+            for (pi in other.actionIntents) {
+                if (mergedActions.size >= MAX_ACTION_INTENTS) break
+                if (mergedActions.none { it == pi }) mergedActions.add(pi)
+            }
             return CapturedIntents(
                 contentIntent = contentIntent ?: other.contentIntent,
                 bubbleIntent = bubbleIntent ?: other.bubbleIntent,
+                actionIntents = mergedActions,
             )
         }
 
@@ -32,6 +45,7 @@ object PendingIntentStore {
             return CapturedIntents(
                 contentIntent = if (contentIntent == target) null else contentIntent,
                 bubbleIntent = if (bubbleIntent == target) null else bubbleIntent,
+                actionIntents = actionIntents.filterNot { it == target },
             )
         }
     }
@@ -68,10 +82,12 @@ object PendingIntentStore {
         text: String,
         contentIntent: PendingIntent?,
         bubbleIntent: PendingIntent? = null,
+        actionIntents: List<PendingIntent> = emptyList(),
     ) {
         val captured = CapturedIntents(
             contentIntent = contentIntent,
             bubbleIntent = bubbleIntent,
+            actionIntents = actionIntents.distinct().take(MAX_ACTION_INTENTS),
         )
         if (captured.isEmpty) return
 
@@ -95,9 +111,9 @@ object PendingIntentStore {
 
     /**
      * Returns deduplicated, priority-ordered live [PendingIntent] candidates:
-     * 1. Exact Room notificationId (contentIntent, then bubbleIntent)
-     * 2. Matching Android sbnKey (contentIntent, then bubbleIntent)
-     * 3. Matching `(packageName, title, text)` fingerprint (contentIntent, then bubbleIntent)
+     * 1. contentIntent (by Room notificationId, sbnKey, then content fingerprint)
+     * 2. bubbleIntent (by ID, sbnKey, then fingerprint)
+     * 3. ranked non-destructive actionIntents (e.g. "Read", "Open", "View")
      */
     fun getCandidates(
         notificationId: Long,
@@ -107,7 +123,7 @@ object PendingIntentStore {
         text: String,
     ): List<PendingIntent> {
         val cKey = contentKey(packageName, title, text)
-        val result = ArrayList<PendingIntent>(4)
+        val result = ArrayList<PendingIntent>(6)
         fun addUnique(pi: PendingIntent?) {
             if (pi != null && result.none { it == pi }) {
                 result.add(pi)
@@ -124,6 +140,9 @@ object PendingIntentStore {
             addUnique(idEntry?.bubbleIntent)
             addUnique(keyEntry?.bubbleIntent)
             addUnique(contentEntry?.bubbleIntent)
+            idEntry?.actionIntents?.forEach(::addUnique)
+            keyEntry?.actionIntents?.forEach(::addUnique)
+            contentEntry?.actionIntents?.forEach(::addUnique)
         }
         return result
     }

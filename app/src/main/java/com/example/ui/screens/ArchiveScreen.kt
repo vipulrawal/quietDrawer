@@ -41,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,8 +53,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.model.ArchiveGroupMode
+import com.example.service.FallbackReason
 import com.example.service.LaunchResult
 import com.example.service.NotificationLauncher
+import kotlinx.coroutines.launch
 import com.example.ui.QuietDrawerViewModel
 import com.example.ui.components.AppIconImage
 import com.example.ui.components.SwipeableArchivedRow
@@ -70,6 +73,7 @@ fun ArchiveScreen(
     val collapsedSections by viewModel.collapsedArchiveSections.collectAsStateWithLifecycle()
 
     var showClearConfirm by remember { mutableStateOf(false) }
+    val launchScope = rememberCoroutineScope()
 
     val totalArchived = remember(sections) {
         sections.sumOf { it.notifications.size }
@@ -352,11 +356,23 @@ fun ArchiveScreen(
                                     appsProvider = viewModel.installedAppsProvider,
                                     showAppHeader = groupMode == ArchiveGroupMode.BY_DATE,
                                     onClick = {
-                                        val result = NotificationLauncher.openNotification(context, item)
-                                        if (result is LaunchResult.Failed) {
-                                            viewModel.emitFeedbackMessage(
-                                                context.getString(R.string.open_app_failed, result.appName)
-                                            )
+                                        launchScope.launch {
+                                            when (val result = NotificationLauncher.openNotificationResilient(context, item)) {
+                                                is LaunchResult.Failed -> viewModel.emitFeedbackMessage(
+                                                    context.getString(R.string.open_app_failed, result.appName)
+                                                )
+                                                is LaunchResult.OpenedApp -> {
+                                                    val resId = when (result.reason) {
+                                                        FallbackReason.TOKEN_EXPIRED -> R.string.open_fallback_expired
+                                                        FallbackReason.LISTENER_UNAVAILABLE -> R.string.open_fallback_listener_unavailable
+                                                        FallbackReason.NO_STANDALONE_LINK -> R.string.open_fallback_no_link
+                                                    }
+                                                    viewModel.emitFeedbackMessage(
+                                                        context.getString(resId, result.appName)
+                                                    )
+                                                }
+                                                else -> Unit
+                                            }
                                         }
                                     },
                                     onRestore = { viewModel.restoreSingleFromArchive(item) },

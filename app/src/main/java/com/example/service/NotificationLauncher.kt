@@ -3,6 +3,7 @@ package com.example.service
 import android.app.Activity
 import android.app.ActivityOptions
 import android.app.PendingIntent
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -14,32 +15,42 @@ import android.provider.Settings
 import android.util.Log
 import com.example.data.local.NotificationEntity
 
+enum class FallbackReason {
+    TOKEN_EXPIRED,
+    LISTENER_UNAVAILABLE,
+    NO_STANDALONE_LINK,
+}
+
 sealed interface LaunchResult {
     data object OpenedDeepLink : LaunchResult
-    data object OpenedApp : LaunchResult
+    data class OpenedApp(val appName: String, val reason: FallbackReason) : LaunchResult
     data object OpenedAppSettings : LaunchResult
     data class Failed(val appName: String) : LaunchResult
 }
 
 /**
- * 6-tier resilient notification launcher designed to maximize deep-link survival across
+ * 7-tier resilient notification launcher designed to maximize deep-link survival across
  * status-bar hiding, Battery Saver, launcher switches, process kills, and phone reboots:
  *
- * 1. Cached live [PendingIntent] candidates (contentIntent + bubbleIntent, by ID / sbnKey / content)
- *    dispatched from the foreground [Activity] context with API 34-36 BAL opt-in.
- * 2. On-demand live re-hydration from Android's snoozed & active notification pools right at tap time.
+ * 1. Cached live [PendingIntent] candidates (contentIntent, bubbleIntent, ranked open/view
+ *    actionIntents) dispatched from the foreground [Activity] context with API 34-36 BAL opt-in.
+ * 2. On-demand live re-hydration from Android's snoozed & active notification pools right at tap
+ *    time — including a brief (≤650ms) listener rebind wait if Battery Saver killed the process.
  * 3. Persisted `https://` [NotificationEntity.deepLinkUrl] scoped to the originating app package
  *    (survives even full phone reboots when OS PendingIntent binders are destroyed).
- * 4. Conversation/dynamic shortcut via [LauncherApps] (when permitted) or persisted [NotificationEntity.personUri]
- *    scoped to the originating app package.
- * 5. Standard launcher Activity via [PackageManager.getLaunchIntentForPackage].
- * 6. Android App Info screen fallback for headless packages with no launcher Activity.
+ * 4. Conversation/dynamic shortcut via [LauncherApps] (when default launcher).
+ * 5. Persisted safe contact URI (`mailto:`/`tel:`/`smsto:`) scoped to the originating app package.
+ * 6. Standard launcher Activity via [PackageManager.getLaunchIntentForPackage] with a concise
+ *    [FallbackReason] so the user knows why the app fell back to its home screen.
+ * 7. Android App Info screen fallback for headless packages with no launcher Activity.
  */
 object NotificationLauncher {
     private const val TAG = "NotificationLauncher"
 
-    fun openNotification(context: Context, item: NotificationEntity): LaunchResult {
+    suspend fun openNotificationResilient(context: Context, item: NotificationEntity): LaunchResult {
         val launchContext = context.findActivity() ?: context
+        var sawCanceledToken = false
+        var listenerUnavailable = false
 
         // Tier 1: Cached live PendingIntent candidates (exact screen in native app)
         val cachedCandidates = PendingIntentStore.getCandidates(
@@ -50,18 +61,55 @@ object NotificationLauncher {
             text = item.text,
         )
         for (candidate in cachedCandidates) {
-            if (trySendPendingIntent(launchContext, candidate, item)) {
-                return LaunchResult.OpenedDeepLink
+            when (trySendPendingIntent(launchContext, candidate, item)) {
+                SendOutcome.SENT -> return LaunchResult.OpenedDeepLink
+                SendOutcome.CANCELED -> sawCanceledToken = true
+                SendOutcome.FAILED -> Unit
             }
         }
 
-        // Tier 2: On-demand live re-hydration from Android's snoozed/active notifications
-        val liveCandidates = QuietNotificationListenerService.findLiveIntentsOnDemand(item)
+        // Tier 2a: Immediate on-demand lookup against Android's snoozed/active notifications
+        val immediateLive = QuietNotificationListenerService.findLiveIntentsOnDemand(item)
             .filter { live -> cachedCandidates.none { it == live } }
-        for (candidate in liveCandidates) {
-            if (trySendPendingIntent(launchContext, candidate, item)) {
-                return LaunchResult.OpenedDeepLink
+        for (candidate in immediateLive) {
+            when (trySendPendingIntent(launchContext, candidate, item)) {
+                SendOutcome.SENT -> return LaunchResult.OpenedDeepLink
+                SendOutcome.CANCELED -> sawCanceledToken = true
+                SendOutcome.FAILED -> Unit
             }
+        }
+
+        // Tier 2b: Cold-start recovery — if Battery Saver or a launcher switch killed QuietDrawer
+        // and the listener is still rebinding, wait briefly (≤650ms) and retry the live pool.
+        if (QuietNotificationListenerService.isNotificationAccessGranted(launchContext)) {
+            val connected = QuietNotificationListenerService.awaitConnectionAndRehydrate(
+                context = launchContext,
+                timeoutMs = 650L,
+            )
+            if (!connected) {
+                listenerUnavailable = true
+            } else {
+                val alreadyTried = (cachedCandidates + immediateLive).toList()
+                val recoveredCandidates = (
+                    PendingIntentStore.getCandidates(
+                        notificationId = item.id,
+                        sbnKey = item.sbnKey,
+                        packageName = item.packageName,
+                        title = item.title,
+                        text = item.text,
+                    ) + QuietNotificationListenerService.findLiveIntentsOnDemand(item)
+                    ).distinct().filter { candidate -> alreadyTried.none { it == candidate } }
+
+                for (candidate in recoveredCandidates) {
+                    when (trySendPendingIntent(launchContext, candidate, item)) {
+                        SendOutcome.SENT -> return LaunchResult.OpenedDeepLink
+                        SendOutcome.CANCELED -> sawCanceledToken = true
+                        SendOutcome.FAILED -> Unit
+                    }
+                }
+            }
+        } else {
+            listenerUnavailable = true
         }
 
         // Tier 3: Persisted https:// deep link handled natively by the originating app (survives reboot)
@@ -71,26 +119,31 @@ object NotificationLauncher {
             }
         }
 
-        // Tier 4a: Conversation/dynamic shortcut (when available and permitted)
+        // Tier 4: Conversation/dynamic shortcut (when available and permitted as default launcher)
         if (!item.shortcutId.isNullOrBlank() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
             if (tryStartShortcut(launchContext, item.packageName, item.shortcutId)) {
                 return LaunchResult.OpenedDeepLink
             }
         }
 
-        // Tier 4b: Persisted safe contact URI (mailto:/tel:/smsto:) handled by originating app
+        // Tier 5: Persisted safe contact URI (mailto:/tel:/smsto:) handled by originating app
         if (DeepLinkExtractor.isValidPersonUri(item.personUri)) {
             if (tryLaunchScopedUri(launchContext, item.packageName, item.personUri!!)) {
                 return LaunchResult.OpenedDeepLink
             }
         }
 
-        // Tier 5: Originating app's primary launch intent (works forever, even after reboot or in Archive)
+        // Tier 6: Originating app's primary launch intent (works forever, even after reboot or in Archive)
         if (tryLaunchAppPackage(launchContext, item.packageName)) {
-            return LaunchResult.OpenedApp
+            val reason = when {
+                sawCanceledToken -> FallbackReason.TOKEN_EXPIRED
+                listenerUnavailable -> FallbackReason.LISTENER_UNAVAILABLE
+                else -> FallbackReason.NO_STANDALONE_LINK
+            }
+            return LaunchResult.OpenedApp(appName = item.appName, reason = reason)
         }
 
-        // Tier 6: App Info screen fallback so taps never silently fail
+        // Tier 7: App Info screen fallback so taps never silently fail
         if (tryOpenAppDetails(launchContext, item.packageName)) {
             return LaunchResult.OpenedAppSettings
         }
@@ -98,11 +151,17 @@ object NotificationLauncher {
         return LaunchResult.Failed(item.appName)
     }
 
+    private enum class SendOutcome {
+        SENT,
+        CANCELED,
+        FAILED,
+    }
+
     private fun trySendPendingIntent(
         context: Context,
         pendingIntent: PendingIntent,
         item: NotificationEntity,
-    ): Boolean {
+    ): SendOutcome {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 val options = ActivityOptions.makeBasic().apply {
@@ -121,7 +180,7 @@ object NotificationLauncher {
             } else {
                 pendingIntent.send(context, 0, null)
             }
-            true
+            SendOutcome.SENT
         } catch (canceled: PendingIntent.CanceledException) {
             Log.d(TAG, "PendingIntent expired for ${item.packageName}; trying next fallback.")
             PendingIntentStore.removeCanceled(
@@ -132,10 +191,10 @@ object NotificationLauncher {
                 text = item.text,
                 canceledIntent = pendingIntent,
             )
-            false
+            SendOutcome.CANCELED
         } catch (e: Exception) {
             Log.w(TAG, "PendingIntent failed for ${item.packageName}: ${e.message}")
-            false
+            SendOutcome.FAILED
         }
     }
 
@@ -149,11 +208,12 @@ object NotificationLauncher {
                 setPackage(packageName)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            if (intent.resolveActivity(context.packageManager) == null) {
-                return false
-            }
+            // Attempt startActivity directly instead of gating solely on resolveActivity(),
+            // which can return null under Android 11+ package-visibility quirks.
             context.startActivity(intent)
             true
+        } catch (_: ActivityNotFoundException) {
+            false
         } catch (e: Exception) {
             Log.d(TAG, "Scoped URI launch unavailable for $packageName: ${e.message}")
             false

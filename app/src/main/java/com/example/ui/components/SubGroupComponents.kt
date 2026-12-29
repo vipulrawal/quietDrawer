@@ -269,6 +269,146 @@ fun SwipeableSubGroupHeader(
     }
 }
 
+/**
+ * Bottom Sub-Group Swipe Footer: Shown at the end of every expanded topic sub-group
+ * (all sub-groups have 5+ notifications) so the user can swipe left/right or tap Archive/Collapse
+ * without scrolling back up to the sub-group header.
+ */
+@Composable
+fun SwipeableSubGroupFooter(
+    subGroup: NotificationSubGroup,
+    isSelectionMode: Boolean,
+    onCollapseSubGroup: () -> Unit,
+    onArchiveSubGroup: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    CalmSwipeToDismiss(
+        enableStartToEnd = !isSelectionMode,
+        enableEndToStart = !isSelectionMode,
+        positionalThresholdFraction = 0.45f,
+        resetKey = Triple(subGroup.key, subGroup.notifications.size, isSelectionMode),
+        onDismiss = {
+            if (!isSelectionMode) {
+                onArchiveSubGroup()
+            }
+        },
+        backgroundContent = { direction, _, _ ->
+            val alignment = if (direction == CalmSwipeDirection.EndToStart) {
+                Alignment.CenterEnd
+            } else {
+                Alignment.CenterStart
+            }
+            Box(
+                contentAlignment = alignment,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.secondaryContainer)
+                    .padding(horizontal = 18.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Archive,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "${stringResource(R.string.action_archive_topic)} (${subGroup.notifications.size})",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
+            }
+        },
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .testTag("sub_group_footer_${subGroup.key}"),
+    ) {
+        Surface(
+            onClick = onCollapseSubGroup,
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                if (!isSelectionMode) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
+                Icon(
+                    imageVector = Icons.Rounded.Archive,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(
+                        R.string.swipe_to_archive_subgroup_footer,
+                        subGroup.title,
+                        subGroup.notifications.size,
+                    ),
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (!isSelectionMode) {
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.size(16.dp),
+                    )
+                    IconButton(
+                        onClick = onArchiveSubGroup,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("archive_sub_group_footer_button_${subGroup.key}"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Archive,
+                            contentDescription = stringResource(R.string.action_archive_topic),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onCollapseSubGroup,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("collapse_sub_group_footer_button_${subGroup.key}"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ExpandLess,
+                        contentDescription = stringResource(R.string.action_collapse_group),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
 private fun subGroupIcon(kind: SubGroupKind): ImageVector = when (kind) {
     SubGroupKind.MARKETS -> Icons.AutoMirrored.Rounded.TrendingUp
     SubGroupKind.EARNINGS_IPO -> Icons.Rounded.ReceiptLong

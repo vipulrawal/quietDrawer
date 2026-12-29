@@ -41,6 +41,7 @@ data class NotificationAppGroup(
     val appName: String,
     val notifications: List<NotificationEntity>,
     val subGroups: List<NotificationSubGroup> = emptyList(),
+    val directNotifications: List<NotificationEntity> = emptyList(),
     val latestPostedAt: Long,
     val earliestPostedAt: Long,
 )
@@ -163,7 +164,7 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
             } else {
                 list.sortedBy { it.postedAt }
             }
-            val subGroups = NotificationSubGrouper.subGroupIfLarge(
+            val subGroupResult = NotificationSubGrouper.subGroupIfLarge(
                 packageName = pkg,
                 notifications = sortedItems,
                 sortNewestFirst = prefs.sortNewestFirst,
@@ -172,7 +173,8 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
                 packageName = pkg,
                 appName = sortedItems.firstOrNull()?.appName ?: pkg,
                 notifications = sortedItems,
-                subGroups = subGroups,
+                subGroups = subGroupResult.subGroups,
+                directNotifications = subGroupResult.directNotifications,
                 latestPostedAt = list.maxOf { it.postedAt },
                 earliestPostedAt = list.minOf { it.postedAt },
             )

@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.quietdrawer.mrvkxp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 12
-    versionName = "1.2.0"
+    versionCode = 13
+    versionName = "1.2.1"
 
     val oauthConfigFile = file("${rootDir}/firebase-applet-config.json")
     val oauthClientId =

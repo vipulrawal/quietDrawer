@@ -43,6 +43,11 @@ data class NotificationSubGroup(
     val earliestPostedAt: Long,
 )
 
+data class NotificationSubGroupResult(
+    val subGroups: List<NotificationSubGroup>,
+    val directNotifications: List<NotificationEntity>,
+)
+
 /**
  * Private, on-device notification sub-grouper triggered when an app accumulates more than
  * [SUBGROUP_TRIGGER_THRESHOLD] notifications.
@@ -56,13 +61,14 @@ data class NotificationSubGroup(
 object NotificationSubGrouper {
 
     const val SUBGROUP_TRIGGER_THRESHOLD = 15
+    const val MIN_SUBGROUP_SIZE = 5
 
     private const val RECENT_WINDOW_MS = 72L * 60L * 60L * 1000L // 3 days
     private const val MIN_SIMILARITY_CLUSTER_JACCARD = 0.24
     private const val MIN_SHARED_RARE_TOKENS = 2
     private const val MAX_TOPIC_TOKENS_PER_ITEM = 20
     private const val MAX_DOC_FREQ_RATIO = 0.55 // Ignore app-wide boilerplate words appearing in >55% of alerts
-    private const val LARGE_BUCKET_SPLIT_THRESHOLD = 8
+    private const val LARGE_BUCKET_SPLIT_THRESHOLD = 12
 
     private data class ThemeRule(
         val id: String,
@@ -391,9 +397,12 @@ object NotificationSubGrouper {
         packageName: String,
         notifications: List<NotificationEntity>,
         sortNewestFirst: Boolean,
-    ): List<NotificationSubGroup> {
+    ): NotificationSubGroupResult {
         if (notifications.size <= SUBGROUP_TRIGGER_THRESHOLD) {
-            return emptyList()
+            return NotificationSubGroupResult(
+                subGroups = emptyList(),
+                directNotifications = notifications,
+            )
         }
 
         val appHint = "${packageName.lowercase(Locale.ROOT)} ${notifications.firstOrNull()?.appName?.lowercase(Locale.ROOT).orEmpty()}"
@@ -509,7 +518,7 @@ object NotificationSubGrouper {
         }
 
         // If everything collapsed into just 1 group, force a similarity split across all notifications
-        if (result.size <= 1) {
+        val candidates = if (result.size <= 1) {
             val forced = clusterByContextAndSimilarity(
                 packageName = packageName,
                 items = notifications,
@@ -520,12 +529,42 @@ object NotificationSubGrouper {
                 keyPrefix = "sim",
                 isNewsMediaApp = isNewsMediaApp || isNewsletterApp,
             )
-            if (forced.size >= 2) {
-                return sortSubGroups(forced, sortNewestFirst)
+            if (forced.size >= 2) forced else result
+        } else {
+            result
+        }
+
+        // Only keep meaningful topics with MIN_SUBGROUP_SIZE (5+) notifications as sub-groups.
+        // Smaller clusters (< 5) and generic catch-all buckets stay directly inside the main app group.
+        val qualifyingSubGroups = mutableListOf<NotificationSubGroup>()
+        val directIds = HashSet<Long>()
+
+        for (candidate in candidates) {
+            if (candidate.kind != SubGroupKind.OTHER && candidate.notifications.size >= MIN_SUBGROUP_SIZE) {
+                qualifyingSubGroups.add(candidate)
+            } else {
+                candidate.notifications.forEach { directIds.add(it.id) }
             }
         }
 
-        return sortSubGroups(result, sortNewestFirst)
+        if (qualifyingSubGroups.isEmpty()) {
+            return NotificationSubGroupResult(
+                subGroups = emptyList(),
+                directNotifications = notifications,
+            )
+        }
+
+        val directItems = notifications.filter { it.id in directIds }
+        val sortedDirect = if (sortNewestFirst) {
+            directItems.sortedByDescending { it.postedAt }
+        } else {
+            directItems.sortedBy { it.postedAt }
+        }
+
+        return NotificationSubGroupResult(
+            subGroups = sortSubGroups(qualifyingSubGroups, sortNewestFirst),
+            directNotifications = sortedDirect,
+        )
     }
 
     private fun computeBoilerplateTokens(items: List<NotificationEntity>): Set<String> {

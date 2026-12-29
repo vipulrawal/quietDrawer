@@ -7,9 +7,14 @@ import android.os.Build
 import android.os.Bundle
 
 /**
- * Extracts and validates durable deep-link metadata (`https://` URLs and safe contact URIs)
+ * Extracts and validates durable deep-link metadata (`https://`, `http://`, safe package-scoped
+ * custom app schemes like `inshorts://` / `moneycontrol://` / `substack://`, and contact URIs)
  * from Android [Notification] extras so QuietDrawer can still navigate into the originating
  * app's specific screen even after a full phone reboot destroys OS [android.app.PendingIntent] binders.
+ *
+ * Security: Dangerous schemes (`javascript`, `file`, `content`, `intent`, `data`, `blob`, `about`)
+ * are strictly rejected, and every extracted deep link is launched ONLY with
+ * `Intent.setPackage(item.packageName)`.
  */
 object DeepLinkExtractor {
 
@@ -17,9 +22,15 @@ object DeepLinkExtractor {
     private const val MAX_PERSON_URI_LENGTH = 512
     private const val MAX_BUNDLE_SCAN_DEPTH = 2
 
-    private val HTTPS_URL_REGEX = Regex("""https://[^\s<>"'`{}\[\]|\\^]+""", RegexOption.IGNORE_CASE)
+    private val WEB_URL_REGEX = Regex("""https?://[^\s<>"'`{}\[\]|\\^]+""", RegexOption.IGNORE_CASE)
+    private val APP_SCHEME_REGEX = Regex("""[a-z][a-z0-9+.-]{2,24}://[^\s<>"'`{}\[\]|\\^]+""", RegexOption.IGNORE_CASE)
     private val TRAILING_PUNCTUATION = charArrayOf('.', ',', ';', ':', ')', ']', '!', '?', '"', '\'')
     private val ALLOWED_PERSON_SCHEMES = setOf("mailto", "tel", "smsto", "sms")
+    private val BLOCKED_CUSTOM_SCHEMES = setOf(
+        "javascript", "file", "content", "intent", "data", "blob", "about",
+        "android-app", "market", "package", "res", "android.resource", "mailto",
+        "tel", "smsto", "sms", "ftp", "ssh",
+    )
 
     private val PRIORITY_URL_EXTRA_KEYS = listOf(
         "deep_link",
@@ -73,10 +84,11 @@ object DeepLinkExtractor {
     fun extractDeepLinkUrl(extras: Bundle?): String? {
         if (extras == null) return null
 
-        // Priority 1: Explicit deep-link/URL keys that apps sometimes attach in extras
+        // Priority 1: Explicit deep-link/URL keys (accepts https://, http://, and safe app schemes)
         for (key in PRIORITY_URL_EXTRA_KEYS) {
             if (extras.containsKey(key)) {
-                val found = extractHttpsFromValue(extras.get(key))
+                @Suppress("DEPRECATION")
+                val found = extractAnySafeDeepLinkFromValue(extras.get(key))
                 if (found != null && !looksLikeStaticAssetUrl(found)) {
                     return found
                 }
@@ -101,12 +113,12 @@ object DeepLinkExtractor {
         }
 
         for (text in candidateTexts) {
-            val found = findFirstValidHttpsUrl(text)
+            val found = findFirstValidWebUrl(text)
             if (found != null && !looksLikeStaticAssetUrl(found)) return found
         }
 
-        // Priority 3: Shallow recursive scan of custom / WearableExtender sub-bundles for https:// URLs
-        return scanBundleForHttpsUrl(extras, depth = 0)
+        // Priority 3: Shallow recursive scan of custom / WearableExtender sub-bundles
+        return scanBundleForDeepLink(extras, depth = 0)
     }
 
     fun extractPersonUri(extras: Bundle?): String? {
@@ -139,11 +151,25 @@ object DeepLinkExtractor {
         return null
     }
 
+    /**
+     * Accepts `https://`, `http://`, and safe package-scoped custom app URI schemes.
+     * Strictly rejects dangerous schemes (`javascript:`, `file:`, `content:`, `intent:`, etc.).
+     */
     fun isValidDeepLinkUrl(url: String?): Boolean {
         if (url.isNullOrBlank() || url.length > MAX_URL_LENGTH) return false
         return try {
             val parsed = Uri.parse(url)
-            parsed.scheme.equals("https", ignoreCase = true) && !parsed.host.isNullOrBlank()
+            val scheme = parsed.scheme?.lowercase() ?: return false
+            when (scheme) {
+                "https", "http" -> !parsed.host.isNullOrBlank()
+                in BLOCKED_CUSTOM_SCHEMES -> false
+                else -> {
+                    val hasValidName = scheme.length in 3..25 &&
+                        scheme[0].isLetter() &&
+                        scheme.all { it.isLetterOrDigit() || it == '+' || it == '.' || it == '-' }
+                    hasValidName && (!parsed.host.isNullOrBlank() || !parsed.path.isNullOrBlank())
+                }
+            }
         } catch (_: Exception) {
             false
         }
@@ -153,7 +179,7 @@ object DeepLinkExtractor {
         return normalizeValidPersonUri(uriString) != null
     }
 
-    private fun scanBundleForHttpsUrl(bundle: Bundle, depth: Int): String? {
+    private fun scanBundleForDeepLink(bundle: Bundle, depth: Int): String? {
         if (depth > MAX_BUNDLE_SCAN_DEPTH) return null
         val keys = try {
             bundle.keySet()
@@ -173,23 +199,25 @@ object DeepLinkExtractor {
 
             when (value) {
                 is Bundle -> {
-                    scanBundleForHttpsUrl(value, depth + 1)?.let { return it }
+                    scanBundleForDeepLink(value, depth + 1)?.let { return it }
                 }
                 is Uri -> {
                     val url = value.toString()
                     if (isValidDeepLinkUrl(url) && !looksLikeStaticAssetUrl(url)) return url
                 }
                 is CharSequence -> {
-                    findFirstValidHttpsUrl(value.toString())
+                    val text = value.toString()
+                    (findFirstValidWebUrl(text) ?: findFirstValidCustomSchemeUrl(text))
                         ?.takeIf { !looksLikeStaticAssetUrl(it) }
                         ?.let { return it }
                 }
                 is Array<*> -> {
                     for (element in value) {
                         if (element is Bundle) {
-                            scanBundleForHttpsUrl(element, depth + 1)?.let { return it }
+                            scanBundleForDeepLink(element, depth + 1)?.let { return it }
                         } else if (element is CharSequence) {
-                            findFirstValidHttpsUrl(element.toString())
+                            val text = element.toString()
+                            (findFirstValidWebUrl(text) ?: findFirstValidCustomSchemeUrl(text))
                                 ?.takeIf { !looksLikeStaticAssetUrl(it) }
                                 ?.let { return it }
                         }
@@ -200,17 +228,27 @@ object DeepLinkExtractor {
         return null
     }
 
-    private fun extractHttpsFromValue(value: Any?): String? {
+    private fun extractAnySafeDeepLinkFromValue(value: Any?): String? {
         return when (value) {
             is Uri -> value.toString().takeIf(::isValidDeepLinkUrl)
-            is CharSequence -> findFirstValidHttpsUrl(value.toString())
+            is CharSequence -> {
+                val text = value.toString().trim()
+                findFirstValidWebUrl(text) ?: findFirstValidCustomSchemeUrl(text)
+            }
             else -> null
         }
     }
 
-    private fun findFirstValidHttpsUrl(text: String): String? {
+    private fun findFirstValidWebUrl(text: String): String? {
         if (text.isBlank()) return null
-        val match = HTTPS_URL_REGEX.find(text) ?: return null
+        val match = WEB_URL_REGEX.find(text) ?: return null
+        val cleaned = match.value.trimEnd(*TRAILING_PUNCTUATION)
+        return cleaned.takeIf { isValidDeepLinkUrl(it) }
+    }
+
+    private fun findFirstValidCustomSchemeUrl(text: String): String? {
+        if (text.isBlank()) return null
+        val match = APP_SCHEME_REGEX.find(text) ?: return null
         val cleaned = match.value.trimEnd(*TRAILING_PUNCTUATION)
         return cleaned.takeIf { isValidDeepLinkUrl(it) }
     }
@@ -251,11 +289,10 @@ object DeepLinkExtractor {
         return buildList {
             for (bundle in bundles) {
                 bundle.getCharSequence("text")?.toString()?.let(::add)
-                // Some messaging/news bundles expose a direct content URI per message
                 try {
                     @Suppress("DEPRECATION")
                     val uriObj = bundle.get("uri") ?: bundle.get("data_uri")
-                    extractHttpsFromValue(uriObj)?.let(::add)
+                    extractAnySafeDeepLinkFromValue(uriObj)?.let(::add)
                 } catch (_: Exception) {
                     // Ignore malformed third-party bundles
                 }

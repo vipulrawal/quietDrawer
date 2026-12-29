@@ -31,19 +31,24 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+data class LinkHealthSnapshot(
+    val snoozedCount: Int,
+    val snoozeLimit: Int,
+    val liveTokenCount: Int,
+    val savedUrlCount: Int,
+    val totalInboxCount: Int,
+)
+
 /**
  * Core Android [NotificationListenerService] inspired by Before Launcher.
  *
- * Notifications from apps marked "In Status Bar" remain untouched in Android's status bar.
- * Notifications from all other apps are saved to QuietDrawer's local Inbox, their live
- * [PendingIntent]s (contentIntent + publicVersion contentIntent + bubbleIntent + smart-ranked
- * open/view actionIntents) are cached in [PendingIntentStore], and on Android 8+ they are
- * hidden via [snoozeNotification] for up to 30 days instead of [cancelNotification].
- *
- * Snoozing hides notifications from the status bar WITHOUT firing the originating app's
- * deleteIntent (which would revoke the PendingIntent) and keeps the live
- * [StatusBarNotification] inside Android's NotificationManagerService so QuietDrawer can
- * re-hydrate deep links automatically after Battery Saver, launcher switches, or process restarts.
+ * Key guarantees:
+ * 1. Immutable original timestamps: Once a notification `(packageName, title, text)` is saved,
+ *    subsequent un-snoozes or app re-posts NEVER advance `postedAt` to "now".
+ * 2. Strict `sbnKey` isolation: Live tokens match by exact `(sbnKey, title, text)` or
+ *    `(packageName, title, text)` so news apps reusing IDs can never cross-overwrite links.
+ * 3. Safe shared-key pruning: Archived snooze cleanup never cancels a key still referenced by
+ *    any active Inbox notification.
  */
 class QuietNotificationListenerService : NotificationListenerService() {
 
@@ -116,7 +121,6 @@ class QuietNotificationListenerService : NotificationListenerService() {
             return
         }
 
-        // Respect ongoing/media/call/alarm alerts if enabled
         if (prefs.skipOngoingNotifications && !isTestNotification && shouldBypassAsOngoingOrCritical(sbn, notification)) {
             return
         }
@@ -127,7 +131,6 @@ class QuietNotificationListenerService : NotificationListenerService() {
             app.installedAppsProvider.resolveAppName(sbn.packageName)
         }
 
-        // Record package in app_filters so even non-launcher packages become configurable in Filters
         if (!isTestNotification) {
             app.database.appFilterDao().insertIfAbsent(
                 AppFilterEntity(
@@ -162,18 +165,31 @@ class QuietNotificationListenerService : NotificationListenerService() {
             null
         }
 
+        // Compute the best original event timestamp (preferring plausible notification.when if earlier than postTime)
+        val originalPostTime = resolveOriginalTimestamp(sbn, notification)
+
         val dao = app.database.notificationDao()
-        val existingAny = dao.findLatestBySbnKeyAndContent(
+        val exactKeyMatch = dao.findLatestBySbnKeyAndContent(
             sbnKey = sbn.key,
             title = extracted.title,
             text = extracted.text,
         )
+        // Fallback lookup catches rotated sbnKeys when Android un-snoozes, updates, or re-posts identical content
+        val existingAny = exactKeyMatch ?: dao.findLatestByPackageAndContent(
+            packageName = sbn.packageName,
+            title = extracted.title,
+            text = extracted.text,
+        )
 
-        // Handle snooze expiry re-post of an already-archived notification cleanly:
-        // cancel it in Android so it never reappears in the status bar or loops forever.
+        // Suppress identical re-posts of already-archived notifications so they NEVER resurrect as "3m ago"
         if (existingAny != null && existingAny.isArchived) {
-            val archivedCutoff = existingAny.archivedAt ?: existingAny.postedAt
-            if (sbn.postTime <= archivedCutoff) {
+            val isSameKey = existingAny.sbnKey == sbn.key
+            val archivedAt = existingAny.archivedAt ?: existingAny.postedAt
+            val isSpecificContent = (extracted.title.length + extracted.text.length) >= SPECIFIC_CONTENT_MIN_LEN
+            val withinSuppressionWindow = (System.currentTimeMillis() - archivedAt) <= ARCHIVED_REPOST_SUPPRESSION_MS
+            val isOlderOrEqualWhen = notification.`when` in 1L..archivedAt
+
+            if (isSameKey || isOlderOrEqualWhen || (isSpecificContent && withinSuppressionWindow)) {
                 cancelSafely(sbn.key)
                 cancelOrphanedGroupSummaries(sbn.packageName, sbn.groupKey)
                 return
@@ -182,22 +198,17 @@ class QuietNotificationListenerService : NotificationListenerService() {
 
         val existingActive = existingAny?.takeIf { !it.isArchived }
         val savedId = if (existingActive != null) {
-            // If Android un-snoozed an unchanged Inbox notification, silently re-snooze
-            // and refresh its PendingIntents without bumping its timestamp in Inbox.
-            val isUnchangedSnoozeRepost = sbn.postTime <= existingActive.postedAt &&
-                (extracted.bigText == null || extracted.bigText == existingActive.bigText) &&
-                (extracted.subText == null || extracted.subText == existingActive.subText)
-
-            if (!isUnchangedSnoozeRepost || (deepLinkUrl != null && existingActive.deepLinkUrl == null)) {
-                dao.touchNotification(
-                    id = existingActive.id,
-                    postedAt = maxOf(sbn.postTime, existingActive.postedAt),
-                    bigText = extracted.bigText ?: existingActive.bigText,
-                    subText = extracted.subText ?: existingActive.subText,
-                    deepLinkUrl = deepLinkUrl,
-                    personUri = personUri,
-                )
-            }
+            // NEVER jump postedAt forward to "now" on re-post / un-snooze / update!
+            // Only refresh sbnKey, richer body text, and durable deep-link metadata.
+            dao.refreshNotificationMetadata(
+                id = existingActive.id,
+                sbnKey = sbn.key,
+                originalPostedAt = originalPostTime,
+                bigText = extracted.bigText ?: existingActive.bigText,
+                subText = extracted.subText ?: existingActive.subText,
+                deepLinkUrl = deepLinkUrl,
+                personUri = personUri,
+            )
             existingActive.id
         } else {
             dao.insert(
@@ -214,7 +225,7 @@ class QuietNotificationListenerService : NotificationListenerService() {
                     channelId = channelId,
                     deepLinkUrl = deepLinkUrl,
                     personUri = personUri,
-                    postedAt = sbn.postTime,
+                    postedAt = originalPostTime,
                     isArchived = false,
                     archivedAt = null,
                 )
@@ -236,15 +247,20 @@ class QuietNotificationListenerService : NotificationListenerService() {
         hideFromStatusBar(sbn, app)
     }
 
-    /**
-     * Hides the notification from Android's status bar/drawer using a 30-day [snoozeNotification]
-     * on API 26+ so the originating app's deleteIntent is NOT triggered and live [PendingIntent]s
-     * stay preserved inside Android's NotificationManagerService for weeks.
-     *
-     * Uses a patient 2-step verification (with one snooze retry) before ever falling back to
-     * [cancelNotification], preventing Battery Saver or burst latency from prematurely killing
-     * healthy PendingIntents.
-     */
+    private fun resolveOriginalTimestamp(
+        sbn: StatusBarNotification,
+        notification: Notification,
+    ): Long {
+        val postTime = sbn.postTime
+        val notifWhen = notification.`when`
+        val plausibleFloor = postTime - MAX_WHEN_LOOKBACK_MS
+        return if (notifWhen in plausibleFloor until postTime && notifWhen > 0L) {
+            notifWhen
+        } else {
+            postTime
+        }
+    }
+
     private suspend fun hideFromStatusBar(sbn: StatusBarNotification, app: QuietDrawerApplication) {
         val sbnKey = sbn.key
         var usedCancelFallback = false
@@ -257,7 +273,6 @@ class QuietNotificationListenerService : NotificationListenerService() {
                 delay(HIDE_VERIFY_DELAY_MS)
                 var stillActive = findActiveNotification(sbnKey)
                 if (stillActive != null && stillActive.postTime <= sbn.postTime) {
-                    // Patient retry: Battery Saver / heavy bursts can briefly delay IPC updates
                     trySnooze(sbnKey)
                     delay(HIDE_RETRY_VERIFY_DELAY_MS)
                     stillActive = findActiveNotification(sbnKey)
@@ -312,13 +327,6 @@ class QuietNotificationListenerService : NotificationListenerService() {
         }
     }
 
-    /**
-     * Prevents Android's SnoozeHelper from hitting its hard CONCURRENT_SNOOZE_LIMIT (500),
-     * after which snoozeNotification() silently drops requests and leaves alerts in the shade.
-     *
-     * Always purges archived/stale keys first. Active Inbox notifications are NEVER evicted
-     * unless [allowEvictingActive] is true AND the pool genuinely nears Android's 500 cap.
-     */
     private suspend fun pruneSnoozedPoolIfNeeded(
         app: QuietDrawerApplication,
         force: Boolean,
@@ -339,13 +347,14 @@ class QuietNotificationListenerService : NotificationListenerService() {
             }
             if (snoozed.size < SNOOZE_PRUNE_THRESHOLD && !force) return
 
+            // Protect ANY sbnKey still referenced by ANY active Inbox row (prevents shared-key cancellation!)
             val activeInboxKeys = try {
                 app.database.notificationDao().getActiveSbnKeys().toHashSet()
             } catch (_: Exception) {
                 emptySet()
             }
 
-            // Phase 1: Cancel snoozed notifications that are already archived or removed from Inbox
+            // Phase 1: Cancel only snoozed entries with ZERO active Inbox references
             val staleEntries = snoozed.filter { it.key !in activeInboxKeys }
             var remainingCount = snoozed.size
             for (stale in staleEntries) {
@@ -368,10 +377,6 @@ class QuietNotificationListenerService : NotificationListenerService() {
         }
     }
 
-    /**
-     * Removes lingering empty group summary notifications from a filtered package once
-     * all of its non-summary child notifications have been hidden from the status bar.
-     */
     private fun cancelOrphanedGroupSummaries(targetPackage: String, targetGroupKey: String?) {
         if (targetGroupKey.isNullOrBlank()) return
         val active = try {
@@ -414,9 +419,8 @@ class QuietNotificationListenerService : NotificationListenerService() {
     }
 
     /**
-     * Restores live [PendingIntent]s from Android's snoozed and active notification pools into
-     * [PendingIntentStore]. Recovers deep links automatically after Battery Saver, Doze,
-     * launcher switches, or low-memory process kills.
+     * Restores live [PendingIntent]s strictly matching content fingerprints so apps reusing
+     * `sbnKey`s across multiple headlines NEVER cross-overwrite older rows' deep links.
      */
     private suspend fun rehydrateLiveIntentsInternal() {
         val app = application as? QuietDrawerApplication ?: return
@@ -446,15 +450,26 @@ class QuietNotificationListenerService : NotificationListenerService() {
             val extracted = extractNotificationContent(notification, appName)
             val title = extracted?.title.orEmpty()
             val text = extracted?.text.orEmpty()
+            val cKey = PendingIntentStore.contentKey(sbn.packageName, title, text)
 
-            val matchedRows = rowsBySbnKey[sbn.key]
-                ?: if (extracted != null) {
-                    rowsByContentKey[PendingIntentStore.contentKey(sbn.packageName, title, text)]
-                } else {
-                    null
+            // Priority 1: Exact (sbnKey, title, text) match
+            val exactKeyContentMatches = rowsBySbnKey[sbn.key]?.filter {
+                it.title.trim() == title.trim() && it.text.trim() == text.trim()
+            }.orEmpty()
+
+            // Priority 2: Exact (packageName, title, text) match (if sbnKey rotated)
+            val matchedRows = when {
+                exactKeyContentMatches.isNotEmpty() -> exactKeyContentMatches
+                extracted != null && !rowsByContentKey[cKey].isNullOrEmpty() -> rowsByContentKey[cKey].orEmpty()
+                // Priority 3: Bare sbnKey fallback ONLY when exactly ONE active row owns this sbnKey
+                else -> {
+                    val keyRows = rowsBySbnKey[sbn.key].orEmpty()
+                    val activeKeyRows = keyRows.filter { !it.isArchived }
+                    if (activeKeyRows.size == 1) activeKeyRows else emptyList()
                 }
+            }
 
-            if (!matchedRows.isNullOrEmpty()) {
+            if (matchedRows.isNotEmpty()) {
                 for (row in matchedRows) {
                     PendingIntentStore.put(
                         notificationId = row.id,
@@ -528,8 +543,13 @@ class QuietNotificationListenerService : NotificationListenerService() {
             actionIntents.forEach(::addUnique)
         }
 
-        // Priority 1: Exact sbnKey match
-        liveList.firstOrNull { it.key == item.sbnKey }?.let(::captureAndCollect)
+        // Priority 1: Exact sbnKey + content match (never steal a sibling's intent!)
+        liveList.firstOrNull { sbn ->
+            if (sbn.key != item.sbnKey) return@firstOrNull false
+            val notif = sbn.notification ?: return@firstOrNull false
+            val extracted = extractNotificationContent(notif, item.appName) ?: return@firstOrNull false
+            extracted.title == item.title && extracted.text == item.text
+        }?.let(::captureAndCollect)
 
         // Priority 2: Content fingerprint match within same package (if Android rotated sbnKey)
         if (found.isEmpty()) {
@@ -617,10 +637,6 @@ class QuietNotificationListenerService : NotificationListenerService() {
         }
     }
 
-    /**
-     * Collects non-destructive action PendingIntents (e.g., "Read", "Open", "View article")
-     * as backup deep-link tokens while strictly ignoring dismiss/archive/mute/mark-as-read actions.
-     */
     private fun extractOpenActionIntents(
         notification: Notification,
         contentIntent: PendingIntent?,
@@ -632,7 +648,6 @@ class QuietNotificationListenerService : NotificationListenerService() {
         for (action in actions) {
             val pi = action?.actionIntent ?: continue
             if (pi == contentIntent || pi == bubbleIntent) continue
-            // Skip RemoteInput inline-reply actions because firing them without input won't open the item
             if (action.remoteInputs?.isNotEmpty() == true) continue
 
             val label = action.title?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
@@ -657,10 +672,14 @@ class QuietNotificationListenerService : NotificationListenerService() {
         private const val TEST_CHANNEL_ID = "quietdrawer_test_channel"
         private const val EXTRA_IS_TEST_NOTIFICATION = "com.example.EXTRA_IS_TEST_NOTIFICATION"
         private const val SNOOZE_DURATION_MS = 30L * 24L * 60L * 60L * 1000L // 30 days
+        private const val MAX_WHEN_LOOKBACK_MS = 90L * 24L * 60L * 60L * 1000L // 90 days
+        private const val ARCHIVED_REPOST_SUPPRESSION_MS = 14L * 24L * 60L * 60L * 1000L // 14 days
+        private const val SPECIFIC_CONTENT_MIN_LEN = 18
         private const val HIDE_VERIFY_DELAY_MS = 400L
         private const val HIDE_RETRY_VERIFY_DELAY_MS = 900L
         private const val SUMMARY_CLEANUP_DELAY_MS = 220L
         private const val ARCHIVE_CLEANUP_DELAY_MS = 15_000L // After Snackbar Undo window
+        const val ANDROID_SNOOZE_LIMIT = 500
         private const val SNOOZE_PRUNE_THRESHOLD = 420
         private const val SNOOZE_HARD_CAP = 480
         private const val SNOOZE_TARGET_AFTER_PRUNE = 440
@@ -694,10 +713,27 @@ class QuietNotificationListenerService : NotificationListenerService() {
                 .contains(context.packageName)
         }
 
-        /**
-         * Ensures the notification listener is bound (recovering automatically after launcher
-         * switches or Battery Saver) and refreshes live [PendingIntent]s from Android's snoozed pool.
-         */
+        fun getLinkHealthSnapshot(activeInboxItems: List<NotificationEntity>): LinkHealthSnapshot {
+            val snoozedCount = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    activeInstance?.snoozedNotifications?.size ?: 0
+                } catch (_: Exception) {
+                    0
+                }
+            } else {
+                0
+            }
+            val liveTokenCount = PendingIntentStore.countCachedLiveForIds(activeInboxItems)
+            val savedUrlCount = activeInboxItems.count { !it.deepLinkUrl.isNullOrBlank() || !it.personUri.isNullOrBlank() }
+            return LinkHealthSnapshot(
+                snoozedCount = snoozedCount,
+                snoozeLimit = ANDROID_SNOOZE_LIMIT,
+                liveTokenCount = liveTokenCount,
+                savedUrlCount = savedUrlCount,
+                totalInboxCount = activeInboxItems.size,
+            )
+        }
+
         fun ensureConnectedAndRehydrate(context: Context) {
             if (!isNotificationAccessGranted(context)) return
             val instance = activeInstance
@@ -716,11 +752,6 @@ class QuietNotificationListenerService : NotificationListenerService() {
             }
         }
 
-        /**
-         * Cold-start recovery helper called right when a user taps a notification whose in-memory
-         * token isn't cached yet (e.g., right after Battery Saver killed QuietDrawer's process).
-         * Requests a listener rebind if disconnected and waits briefly for live pool access.
-         */
         suspend fun awaitConnectionAndRehydrate(
             context: Context,
             timeoutMs: Long = 650L,
@@ -749,10 +780,6 @@ class QuietNotificationListenerService : NotificationListenerService() {
             }
         }
 
-        /**
-         * Synchronous tap-time lookup against Android's live snoozed & active notification pools
-         * in case [PendingIntentStore] was cleared by a process restart right before the user tapped.
-         */
         fun findLiveIntentsOnDemand(item: NotificationEntity): List<PendingIntent> {
             val instance = activeInstance ?: return emptyList()
             return try {
@@ -763,10 +790,6 @@ class QuietNotificationListenerService : NotificationListenerService() {
             }
         }
 
-        /**
-         * Cleanly cancels snoozed notifications in Android when the user permanently deletes
-         * archived items or clears archive history.
-         */
         fun cancelSnoozedKeys(sbnKeys: Collection<String>) {
             val instance = activeInstance ?: return
             val uniqueKeys = sbnKeys.filter { it.isNotBlank() }.distinct()
@@ -778,11 +801,6 @@ class QuietNotificationListenerService : NotificationListenerService() {
             }
         }
 
-        /**
-         * Releases ONLY archived/stale snoozed notifications shortly after archival (once the
-         * Undo window expires) so Android's SnoozeHelper pool stays well below 500 without
-         * ever evicting active Inbox notifications' live PendingIntents.
-         */
         fun scheduleArchivedSnoozeCleanup(archivedIds: Collection<Long>) {
             val instance = activeInstance ?: return
             if (archivedIds.isEmpty()) return
@@ -797,9 +815,6 @@ class QuietNotificationListenerService : NotificationListenerService() {
             }
         }
 
-        /**
-         * Sweeps any currently visible status-bar notifications from filtered apps into the Inbox.
-         */
         fun sweepActiveStatusBar() {
             val instance = activeInstance ?: return
             instance.serviceScope.launch {
@@ -807,10 +822,6 @@ class QuietNotificationListenerService : NotificationListenerService() {
             }
         }
 
-        /**
-         * Posts a real Android notification on a dedicated test channel so the user can verify
-         * that QuietDrawer intercepts, groups, and launches notifications end-to-end on device.
-         */
         fun postVerificationNotification(context: Context): Boolean {
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 ?: return false

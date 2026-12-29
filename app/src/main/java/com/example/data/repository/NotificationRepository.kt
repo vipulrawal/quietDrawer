@@ -6,17 +6,23 @@ import com.example.data.local.AppFilterDao
 import com.example.data.local.AppFilterEntity
 import com.example.data.local.NotificationDao
 import com.example.data.local.NotificationEntity
+import com.example.data.local.TokenLearningDao
+import com.example.data.local.TokenLearningEntity
+import com.example.ui.util.NotificationTopicLearner
+import com.example.ui.util.TriageSignal
 import kotlinx.coroutines.flow.Flow
 
 class NotificationRepository(
     private val notificationDao: NotificationDao,
     private val appFilterDao: AppFilterDao,
+    private val tokenLearningDao: TokenLearningDao,
     private val installedAppsProvider: InstalledAppsProvider,
 ) {
     val inboxNotifications: Flow<List<NotificationEntity>> = notificationDao.observeInboxNotifications()
     val archivedNotifications: Flow<List<NotificationEntity>> = notificationDao.observeArchivedNotifications()
     val inboxCount: Flow<Int> = notificationDao.observeInboxCount()
     val appFilters: Flow<List<AppFilterEntity>> = appFilterDao.observeAllFilters()
+    val tokenLearning: Flow<List<TokenLearningEntity>> = tokenLearningDao.observeAll()
 
     suspend fun loadLaunchableApps(): List<InstalledAppInfo> {
         return installedAppsProvider.loadLaunchableApps()
@@ -97,6 +103,44 @@ class NotificationRepository(
 
     suspend fun getAllFiltersSnapshot(): List<AppFilterEntity> {
         return appFilterDao.getAllFiltersSnapshot()
+    }
+
+    suspend fun getActiveInboxSnapshot(): List<NotificationEntity> {
+        return notificationDao.getActiveInboxSnapshot()
+    }
+
+    suspend fun recordTriageSignal(
+        items: List<NotificationEntity>,
+        signal: TriageSignal,
+    ) {
+        if (items.isEmpty()) return
+        val nowMs = System.currentTimeMillis()
+        val byPackage = items.groupBy { it.packageName }
+        for ((pkg, pkgItems) in byPackage) {
+            val tokens = pkgItems
+                .flatMap { NotificationTopicLearner.extractFeatures(it) }
+                .distinct()
+            if (tokens.isEmpty()) continue
+            val existing = tokenLearningDao.getByTokens(pkg, tokens).associateBy { it.token }
+            val updated = NotificationTopicLearner.applySignal(
+                existingByToken = existing,
+                packageName = pkg,
+                items = pkgItems,
+                signal = signal,
+                nowMs = nowMs,
+            )
+            if (updated.isNotEmpty()) {
+                tokenLearningDao.upsertAll(updated)
+                tokenLearningDao.prunePackage(
+                    packageName = pkg,
+                    keepLimit = NotificationTopicLearner.MAX_TOKENS_PER_APP,
+                )
+            }
+        }
+    }
+
+    suspend fun clearLearnedTopics() {
+        tokenLearningDao.clearAll()
     }
 
     /**

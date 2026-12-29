@@ -15,37 +15,20 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Article
-import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.rounded.TrendingUp
-import androidx.compose.material.icons.rounded.AccountBalance
 import androidx.compose.material.icons.rounded.Archive
-import androidx.compose.material.icons.rounded.BusinessCenter
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.CurrencyBitcoin
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Favorite
-import androidx.compose.material.icons.rounded.Flight
-import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.LocalOffer
-import androidx.compose.material.icons.rounded.LocalShipping
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Movie
-import androidx.compose.material.icons.rounded.Payments
-import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
-import androidx.compose.material.icons.rounded.ReceiptLong
-import androidx.compose.material.icons.rounded.Science
-import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.SportsCricket
+import androidx.compose.material.icons.rounded.Summarize
 import androidx.compose.material.icons.rounded.Tag
-import androidx.compose.material.icons.rounded.Topic
-import androidx.compose.material.icons.rounded.Work
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -410,31 +393,12 @@ fun SwipeableSubGroupFooter(
 }
 
 private fun subGroupIcon(kind: SubGroupKind): ImageVector = when (kind) {
-    SubGroupKind.MARKETS -> Icons.AutoMirrored.Rounded.TrendingUp
-    SubGroupKind.EARNINGS_IPO -> Icons.Rounded.ReceiptLong
-    SubGroupKind.ECONOMY -> Icons.Rounded.AccountBalance
-    SubGroupKind.PERSONAL_FINANCE -> Icons.Rounded.Payments
-    SubGroupKind.CRYPTO -> Icons.Rounded.CurrencyBitcoin
-    SubGroupKind.BUSINESS -> Icons.Rounded.BusinessCenter
-    SubGroupKind.TECH_AI -> Icons.Rounded.Memory
-    SubGroupKind.SPORTS -> Icons.Rounded.SportsCricket
-    SubGroupKind.POLITICS_WORLD -> Icons.Rounded.Public
-    SubGroupKind.ENTERTAINMENT -> Icons.Rounded.Movie
-    SubGroupKind.SCIENCE_CLIMATE -> Icons.Rounded.Science
-    SubGroupKind.SECURITY -> Icons.Rounded.Security
-    SubGroupKind.ORDERS -> Icons.Rounded.LocalShipping
-    SubGroupKind.PAYMENTS -> Icons.Rounded.Payments
-    SubGroupKind.TRAVEL -> Icons.Rounded.Flight
-    SubGroupKind.CALENDAR -> Icons.Rounded.CalendarMonth
-    SubGroupKind.PROMOTIONS -> Icons.Rounded.LocalOffer
-    SubGroupKind.NEWS -> Icons.AutoMirrored.Rounded.Article
-    SubGroupKind.WORK -> Icons.Rounded.Work
-    SubGroupKind.HEALTH -> Icons.Rounded.Favorite
-    SubGroupKind.SOCIAL -> Icons.Rounded.Forum
-    SubGroupKind.MESSAGES -> Icons.AutoMirrored.Rounded.Chat
-    SubGroupKind.SYSTEM -> Icons.Rounded.Settings
+    SubGroupKind.ACTION_URGENT -> Icons.Rounded.NotificationsActive
+    SubGroupKind.BREAKING_LIVE -> Icons.Rounded.Bolt
+    SubGroupKind.READS -> Icons.AutoMirrored.Rounded.Article
+    SubGroupKind.DIGEST -> Icons.Rounded.Summarize
+    SubGroupKind.PROMOS_LOW -> Icons.Rounded.LocalOffer
     SubGroupKind.CHANNEL -> Icons.Rounded.Tag
-    SubGroupKind.SENDER -> Icons.Rounded.Person
-    SubGroupKind.SIMILAR -> Icons.Rounded.Topic
-    SubGroupKind.OTHER -> Icons.Rounded.Topic
+    SubGroupKind.OVERFLOW_DATE -> Icons.Rounded.CalendarMonth
+    SubGroupKind.OVERFLOW_BATCH -> Icons.Rounded.History
 }

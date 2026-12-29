@@ -8,12 +8,14 @@ import java.util.LinkedHashMap
  * from intercepted notifications (primary contentIntent, bubbleMetadata intent, and
  * smart-ranked non-destructive actionIntents like "Read", "Open", "View").
  *
- * Indexed by Room notification ID, Android sbnKey, and a stable content fingerprint
- * `(packageName, title, text)` so re-hydration after process restarts or sbnKey rotations
- * always reconnects notifications to their exact originating screen.
+ * Isolation guarantee: To prevent high-volume apps that reuse `sbnKey`s (e.g., news apps
+ * posting bursts under one tag/ID) from cross-overwriting sibling stories' deep links,
+ * entries are keyed strictly by Room notification ID and `(packageName, title, text)` content
+ * fingerprint. The `sbnKey` map stores its owning content fingerprint and is only consulted
+ * when that fingerprint matches the tapped notification.
  */
 object PendingIntentStore {
-    private const val MAX_ENTRIES = 700
+    private const val MAX_ENTRIES = 800
     private const val MAX_ACTION_INTENTS = 3
 
     data class CapturedIntents(
@@ -50,6 +52,11 @@ object PendingIntentStore {
         }
     }
 
+    private data class KeyedEntry(
+        val contentKey: String,
+        val intents: CapturedIntents,
+    )
+
     private val lock = Any()
 
     private val byNotificationId = object : LinkedHashMap<Long, CapturedIntents>(128, 0.75f, true) {
@@ -58,8 +65,8 @@ object PendingIntentStore {
         }
     }
 
-    private val bySbnKey = object : LinkedHashMap<String, CapturedIntents>(128, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CapturedIntents>?): Boolean {
+    private val bySbnKey = object : LinkedHashMap<String, KeyedEntry>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, KeyedEntry>?): Boolean {
             return size > MAX_ENTRIES
         }
     }
@@ -99,9 +106,12 @@ object PendingIntentStore {
                 } ?: captured
             }
             if (sbnKey.isNotBlank()) {
-                bySbnKey[sbnKey] = bySbnKey[sbnKey]?.let { existing ->
-                    captured.mergeWith(existing)
-                } ?: captured
+                val existingForKey = bySbnKey[sbnKey]
+                bySbnKey[sbnKey] = if (existingForKey != null && existingForKey.contentKey == cKey) {
+                    KeyedEntry(cKey, captured.mergeWith(existingForKey.intents))
+                } else {
+                    KeyedEntry(cKey, captured)
+                }
             }
             byContentKey[cKey] = byContentKey[cKey]?.let { existing ->
                 captured.mergeWith(existing)
@@ -110,10 +120,8 @@ object PendingIntentStore {
     }
 
     /**
-     * Returns deduplicated, priority-ordered live [PendingIntent] candidates:
-     * 1. contentIntent (by Room notificationId, sbnKey, then content fingerprint)
-     * 2. bubbleIntent (by ID, sbnKey, then fingerprint)
-     * 3. ranked non-destructive actionIntents (e.g. "Read", "Open", "View")
+     * Returns deduplicated, priority-ordered live [PendingIntent] candidates strictly scoped
+     * to this exact notification so a sibling sharing the same `sbnKey` can never hijack it.
      */
     fun getCandidates(
         notificationId: Long,
@@ -131,7 +139,7 @@ object PendingIntentStore {
         }
         synchronized(lock) {
             val idEntry = byNotificationId[notificationId]
-            val keyEntry = bySbnKey[sbnKey]
+            val keyEntry = bySbnKey[sbnKey]?.takeIf { it.contentKey == cKey }?.intents
             val contentEntry = byContentKey[cKey]
 
             addUnique(idEntry?.contentIntent)
@@ -148,8 +156,29 @@ object PendingIntentStore {
     }
 
     /**
-     * Removes ONLY the specific canceled [PendingIntent] token without disturbing newer
-     * sibling notifications that share the same sbnKey or content key.
+     * Counts how many of the supplied active Inbox notification IDs currently have at least
+     * one live token cached in memory (used for the Link Health summary in Settings).
+     */
+    fun countCachedLiveForIds(
+        items: Collection<com.example.data.local.NotificationEntity>,
+    ): Int {
+        if (items.isEmpty()) return 0
+        synchronized(lock) {
+            return items.count { item ->
+                val cKey = contentKey(item.packageName, item.title, item.text)
+                val byId = byNotificationId[item.id]
+                val byContent = byContentKey[cKey]
+                val byKey = bySbnKey[item.sbnKey]?.takeIf { it.contentKey == cKey }?.intents
+                (byId != null && !byId.isEmpty) ||
+                    (byContent != null && !byContent.isEmpty) ||
+                    (byKey != null && !byKey.isEmpty)
+            }
+        }
+    }
+
+    /**
+     * Removes ONLY the specific canceled [PendingIntent] token without disturbing sibling
+     * notifications that share the same sbnKey or content key.
      */
     fun removeCanceled(
         notificationId: Long,
@@ -165,9 +194,11 @@ object PendingIntentStore {
                 val cleaned = entry.without(canceledIntent)
                 if (cleaned.isEmpty) byNotificationId.remove(notificationId) else byNotificationId[notificationId] = cleaned
             }
-            bySbnKey[sbnKey]?.let { entry ->
-                val cleaned = entry.without(canceledIntent)
-                if (cleaned.isEmpty) bySbnKey.remove(sbnKey) else bySbnKey[sbnKey] = cleaned
+            bySbnKey[sbnKey]?.let { keyed ->
+                if (keyed.contentKey == cKey) {
+                    val cleaned = keyed.intents.without(canceledIntent)
+                    if (cleaned.isEmpty) bySbnKey.remove(sbnKey) else bySbnKey[sbnKey] = KeyedEntry(cKey, cleaned)
+                }
             }
             byContentKey[cKey]?.let { entry ->
                 val cleaned = entry.without(canceledIntent)

@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Button
@@ -95,10 +96,15 @@ fun SettingsScreen(
     val prefs by viewModel.userPreferences.collectAsStateWithLifecycle()
     val hasAccess by viewModel.isNotificationAccessGranted.collectAsStateWithLifecycle()
     val isBatteryUnrestricted by viewModel.isIgnoringBatteryOptimizations.collectAsStateWithLifecycle()
+    val linkHealth by viewModel.linkHealth.collectAsStateWithLifecycle()
     val updateResult by viewModel.updateCheckResult.collectAsStateWithLifecycle()
     val backupState by viewModel.driveBackupState.collectAsStateWithLifecycle()
 
     var updateSourceText by rememberSaveable { mutableStateOf(prefs.updateFeedUrl) }
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshLinkHealth()
+    }
 
     LaunchedEffect(prefs.updateFeedUrl) {
         if (updateSourceText.isBlank() && prefs.updateFeedUrl.isNotBlank()) {
@@ -449,6 +455,23 @@ fun SettingsScreen(
                                     MaterialTheme.colorScheme.tertiary
                                 },
                             )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = stringResource(
+                                    R.string.settings_link_health_summary,
+                                    linkHealth.snoozedCount,
+                                    linkHealth.snoozeLimit,
+                                    linkHealth.liveTokenCount,
+                                    linkHealth.savedUrlCount,
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (linkHealth.snoozedCount >= 420) {
+                                    MaterialTheme.colorScheme.tertiary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.testTag("settings_link_health_summary"),
+                            )
                         }
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
@@ -456,6 +479,41 @@ fun SettingsScreen(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(18.dp),
                         )
+                    }
+
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                        modifier = Modifier.padding(vertical = 10.dp),
+                    )
+
+                    // Reset private on-device topic learner
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { viewModel.resetLearnedTopics() }
+                            .padding(vertical = 6.dp)
+                            .testTag("settings_reset_learner_row"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.RestartAlt,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.settings_reset_learner_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = stringResource(R.string.settings_reset_learner_subtitle),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
 
                     HorizontalDivider(

@@ -16,10 +16,13 @@ import com.example.data.model.AppFilterTab
 import com.example.data.model.ArchiveGroupMode
 import com.example.data.model.ThemeMode
 import com.example.data.prefs.UserPreferences
+import com.example.data.local.TokenLearningEntity
+import com.example.service.LinkHealthSnapshot
 import com.example.service.QuietNotificationListenerService
 import com.example.ui.util.NotificationSubGroup
 import com.example.ui.util.NotificationSubGrouper
 import com.example.ui.util.TimeFormatter
+import com.example.ui.util.TriageSignal
 import com.example.update.UpdateCheckResult
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
@@ -118,6 +121,17 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
 
     val isListenerConnected: StateFlow<Boolean> = QuietNotificationListenerService.isConnected
 
+    private val _linkHealth = MutableStateFlow(
+        LinkHealthSnapshot(
+            snoozedCount = 0,
+            snoozeLimit = 500,
+            liveTokenCount = 0,
+            savedUrlCount = 0,
+            totalInboxCount = 0,
+        )
+    )
+    val linkHealth: StateFlow<LinkHealthSnapshot> = _linkHealth.asStateFlow()
+
     val inboxCount: StateFlow<Int> = repository.inboxCount.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
@@ -143,9 +157,10 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
 
     val inboxGroups: StateFlow<List<NotificationAppGroup>> = combine(
         repository.inboxNotifications,
+        repository.tokenLearning,
         _inboxSearchQuery,
         userPreferences,
-    ) { items, query, prefs ->
+    ) { items, learnedRows, query, prefs ->
         val trimmed = query.trim()
         val filtered = if (trimmed.isEmpty()) {
             items
@@ -158,6 +173,10 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
             }
         }
 
+        val weightsByPkg: Map<String, Map<String, TokenLearningEntity>> = learnedRows
+            .groupBy { it.packageName }
+            .mapValues { (_, rows) -> rows.associateBy { it.token } }
+
         val grouped = filtered.groupBy { it.packageName }.map { (pkg, list) ->
             val sortedItems = if (prefs.sortNewestFirst) {
                 list.sortedByDescending { it.postedAt }
@@ -168,6 +187,7 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
                 packageName = pkg,
                 notifications = sortedItems,
                 sortNewestFirst = prefs.sortNewestFirst,
+                learnedWeightsForApp = weightsByPkg[pkg].orEmpty(),
             )
             NotificationAppGroup(
                 packageName = pkg,
@@ -348,10 +368,18 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
             QuietNotificationListenerService.isNotificationAccessGranted(app)
     }
 
+    fun refreshLinkHealth() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeItems = repository.getActiveInboxSnapshot()
+            _linkHealth.value = QuietNotificationListenerService.getLinkHealthSnapshot(activeItems)
+        }
+    }
+
     fun onAppResumed() {
         refreshNotificationAccess()
         _isIgnoringBatteryOptimizations.value = checkIgnoringBatteryOptimizations(app)
         QuietNotificationListenerService.ensureConnectedAndRehydrate(app)
+        refreshLinkHealth()
         maybeRunDailyUpdateCheck()
     }
 
@@ -534,7 +562,9 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
                 next
             }
             if (archived.isNotEmpty()) {
+                repository.recordTriageSignal(listOf(item), TriageSignal.SINGLE_ARCHIVE)
                 QuietNotificationListenerService.scheduleArchivedSnoozeCleanup(archived)
+                refreshLinkHealth()
                 _events.emit(
                     UiFeedbackEvent.ArchivedWithUndo(
                         message = "Archived notification from ${item.appName}",
@@ -547,6 +577,10 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
 
     // Level 2 Archival: Full app group
     fun archiveGroup(packageName: String, appName: String) {
+        val snapshotItems = inboxGroups.value
+            .firstOrNull { it.packageName == packageName }
+            ?.notifications
+            .orEmpty()
         viewModelScope.launch {
             val archived = repository.archiveGroup(packageName)
             if (archived.isNotEmpty()) {
@@ -558,8 +592,15 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
                     }
                     next
                 }
+                if (snapshotItems.isNotEmpty()) {
+                    repository.recordTriageSignal(
+                        items = snapshotItems.filter { it.id in archivedSet },
+                        signal = TriageSignal.BATCH_ARCHIVE,
+                    )
+                }
                 val label = if (archived.size == 1) "1 notification" else "${archived.size} notifications"
                 QuietNotificationListenerService.scheduleArchivedSnoozeCleanup(archived)
+                refreshLinkHealth()
                 _events.emit(
                     UiFeedbackEvent.ArchivedWithUndo(
                         message = "Archived $label from $appName",
@@ -578,6 +619,10 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
         ids: List<Long>,
     ) {
         if (ids.isEmpty()) return
+        val idSet = ids.toSet()
+        val snapshotItems = inboxGroups.value
+            .flatMap { it.notifications }
+            .filter { it.id in idSet }
         viewModelScope.launch {
             val archived = repository.archiveSelected(ids)
             if (archived.isNotEmpty()) {
@@ -590,8 +635,15 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
                     }
                     next
                 }
+                if (snapshotItems.isNotEmpty()) {
+                    repository.recordTriageSignal(
+                        items = snapshotItems.filter { it.id in archivedSet },
+                        signal = TriageSignal.BATCH_ARCHIVE,
+                    )
+                }
                 val label = if (archived.size == 1) "1 notification" else "${archived.size} notifications"
                 QuietNotificationListenerService.scheduleArchivedSnoozeCleanup(archived)
+                refreshLinkHealth()
                 _events.emit(
                     UiFeedbackEvent.ArchivedWithUndo(
                         message = "Archived $label · $topicTitle ($appName)",
@@ -606,12 +658,24 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
     fun archiveSelected() {
         val ids = _selectedIds.value.toList()
         if (ids.isEmpty()) return
+        val idSet = ids.toSet()
+        val snapshotItems = inboxGroups.value
+            .flatMap { it.notifications }
+            .filter { it.id in idSet }
         viewModelScope.launch {
             val archived = repository.archiveSelected(ids)
             clearSelection()
             if (archived.isNotEmpty()) {
+                val archivedSet = archived.toSet()
+                if (snapshotItems.isNotEmpty()) {
+                    repository.recordTriageSignal(
+                        items = snapshotItems.filter { it.id in archivedSet },
+                        signal = if (archived.size >= 2) TriageSignal.BATCH_ARCHIVE else TriageSignal.SINGLE_ARCHIVE,
+                    )
+                }
                 val label = if (archived.size == 1) "1 notification" else "${archived.size} notifications"
                 QuietNotificationListenerService.scheduleArchivedSnoozeCleanup(archived)
+                refreshLinkHealth()
                 _events.emit(
                     UiFeedbackEvent.ArchivedWithUndo(
                         message = "Archived $label",
@@ -652,8 +716,18 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun onNotificationOpened(item: NotificationEntity) {
+        viewModelScope.launch {
+            repository.recordTriageSignal(listOf(item), TriageSignal.OPEN)
+        }
         if (!item.isArchived && userPreferences.value.archiveOnClick) {
             archiveSingle(item)
+        }
+    }
+
+    fun resetLearnedTopics() {
+        viewModelScope.launch {
+            repository.clearLearnedTopics()
+            _events.emit(UiFeedbackEvent.Message("Cleared learned topic weights"))
         }
     }
 

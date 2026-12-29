@@ -51,13 +51,30 @@ interface NotificationDao {
         text: String,
     ): NotificationEntity?
 
+    @Query(
+        """
+        SELECT * FROM filtered_notifications
+        WHERE packageName = :packageName
+          AND title = :title
+          AND text = :text
+        ORDER BY isArchived ASC, postedAt DESC
+        LIMIT 1
+        """
+    )
+    suspend fun findLatestByPackageAndContent(
+        packageName: String,
+        title: String,
+        text: String,
+    ): NotificationEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(notification: NotificationEntity): Long
 
     @Query(
         """
         UPDATE filtered_notifications
-        SET postedAt = :postedAt,
+        SET sbnKey = :sbnKey,
+            postedAt = CASE WHEN :originalPostedAt < postedAt THEN :originalPostedAt ELSE postedAt END,
             bigText = :bigText,
             subText = :subText,
             deepLinkUrl = COALESCE(:deepLinkUrl, deepLinkUrl),
@@ -65,9 +82,10 @@ interface NotificationDao {
         WHERE id = :id
         """
     )
-    suspend fun touchNotification(
+    suspend fun refreshNotificationMetadata(
         id: Long,
-        postedAt: Long,
+        sbnKey: String,
+        originalPostedAt: Long,
         bigText: String?,
         subText: String?,
         deepLinkUrl: String? = null,
@@ -103,6 +121,9 @@ interface NotificationDao {
 
     @Query("SELECT * FROM filtered_notifications ORDER BY isArchived ASC, postedAt DESC LIMIT :limit")
     suspend fun getRecentNotificationsForRehydration(limit: Int = 400): List<NotificationEntity>
+
+    @Query("SELECT * FROM filtered_notifications WHERE isArchived = 0 ORDER BY postedAt DESC")
+    suspend fun getActiveInboxSnapshot(): List<NotificationEntity>
 
     @Query("SELECT * FROM filtered_notifications ORDER BY postedAt DESC")
     suspend fun getAllNotificationsSnapshot(): List<NotificationEntity>

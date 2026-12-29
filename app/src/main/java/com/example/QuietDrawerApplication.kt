@@ -26,6 +26,7 @@ class QuietDrawerApplication : Application() {
         NotificationRepository(
             notificationDao = database.notificationDao(),
             appFilterDao = database.appFilterDao(),
+            tokenLearningDao = database.tokenLearningDao(),
             installedAppsProvider = installedAppsProvider,
         )
     }
